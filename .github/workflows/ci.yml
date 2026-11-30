@@ -6,7 +6,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    # The fork also runs the full suite on its upstream-merge branches.
+    branches: [main, "merge-upstream-*"]
 
 permissions:
   contents: read
