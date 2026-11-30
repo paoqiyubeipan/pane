@@ -134,16 +134,20 @@ Pane scans those logs (Claude, Codex, Grok, OpenCode, Devin CLI,
 Droid CLI, Antigravity, Cursor CSV, MiniMax CLI, Kimi Code, Qwen Code,
 Command Code, Muse Code, Mistral Vibe, the pi coding agent and its oh-my-pi / Step Code forks, the Hermes
 desktop app), prices each
-request with live per-model rates (LiteLLM /
-models.dev, refreshed daily — hourly while unknown models are around, so
-brand-new models price within the hour), and draws the Today /
+request with live per-model rates (LiteLLM / models.dev /
+OpenRouter, plus Pane's own price list — refreshed daily, hourly while
+unknown models are around, so
+brand-new models price within the hour — plus vendor-published rates
+built into Pane for models the catalogs haven't added yet, such as
+Claude Fable 5.2), and draws the Today /
 Yesterday / 30-day donut with a per-model breakdown. Click the ring to
 flip between dollars and tokens. On a flat-rate plan this shows what
 your usage *would* cost at API prices — the best ad for your
 subscription you'll ever see. Requests on models with no public
-pricing keep their measured tokens in the counts, but no dollars are
-ever guessed for them — a ⚠ on the provider's spend row says the real
-cost runs a little higher than shown.
+pricing still count their measured tokens. A ⚠ on the provider's spend
+row means some requests couldn't be priced. For OpenCode messages that
+Pane cannot price, Pane keeps OpenCode's recorded cost, even if it's $0,
+without showing a warning for those messages.
 
 **5. Staying local.** All of the above happens on your machine. There is
 no account, and your quotas, spend, and provider data never leave your
@@ -170,7 +174,7 @@ error text) — see [Privacy](#privacy--security) for the full contract.
 | Z.ai | API key (Settings), CLI key file, or env var |
 | Antigravity | Local language server, or Google Cloud Code API via Credential Manager; local conversation databases for spend |
 | DeepSeek | API key (Settings) → balance |
-| StepFun | API key (Settings, or Step Code's saved `platform_*` key as fallback) → balance + vouchers with credits-used meter; Step Plan tier is opt-in in Settings; `step-*` spend routed from Claude Code / Codex / OpenCode / oh-my-pi / Step Code |
+| StepFun | API key (Settings, or Step Code's saved `platform_*` key as fallback) → balance + vouchers with credits-used meter, usage trend; `step-*` spend routed from Claude Code / Codex / OpenCode / oh-my-pi / Step Code |
 | Kimi API | Platform API key (Settings) → wallet balance and credits-used meter (global + CN endpoints) |
 | Kimi Code | Official CLI login (`kimi login`) or pasted Kimi For Coding plan key → Session + Weekly bars and membership name (Moderato / Allegretto / Allegro / Vivace); optional Kimi API wallet bar; local session spend |
 | ElevenLabs | API key (Settings) → character quota with reset pacing |
@@ -180,10 +184,10 @@ error text) — see [Privacy](#privacy--security) for the full contract.
 | Muse Code | `muse login` device token (`%USERPROFILE%\.config\muse\auth.json`) → 5-hour and weekly usage + local spend |
 | Mistral Vibe | Pasted console.mistral.ai Cookie header → Vibe allowance + local spend |
 | Kilo | Kilo CLI login file or API key → credit blocks + Kilo Pass |
-| AihubMix | API key (Settings or auto-detected from OpenCode) → usage vs spending limit |
+| AihubMix | API key (Settings or auto-detected from OpenCode) → usage vs spending limit; new models are priced from AihubMix's own public price list |
 | One/New API | Add multiple compatible sites and keys in Settings; one quota card per key, with owner-only local secret storage |
 | Sub2API | Add multiple Sub2API sites and keys in Settings; one card per key from each site's `GET /v1/usage` — keys stay owner-only local and are sent only to the configured origin |
-| Qwen Code | Coding Plan key (Settings or env) → 5h/weekly/monthly request quotas + local spend |
+| Qwen Code | Coding Plan key (Settings or env) → 5h/weekly/monthly request quotas + local spend; Token Plan detected from Qwen Code's settings → local requests + spend + QwenCloud dashboard link |
 | Hermes | Local ledger `%LOCALAPPDATA%\hermes\state.db` → two recent user models, routes, and catalog-priced spend, including scoped AihubMix launch-model rates |
 
 *OpenCode's meters use the official usage API that shipped in
@@ -303,8 +307,9 @@ Additional thanks:
 - [Tauri](https://tauri.app/) — the app shell that keeps Pane tiny.
 - [prasen.dev](https://www.prasen.dev/) — the original SDF liquid-glass
   lens technique the UI's refraction is ported from.
-- [LiteLLM](https://github.com/BerriAI/litellm) and
-  [models.dev](https://models.dev/) — open model-price catalogs powering
+- [LiteLLM](https://github.com/BerriAI/litellm),
+  [models.dev](https://models.dev/) and
+  [OpenRouter](https://openrouter.ai/) — open model-price catalogs powering
   the spend engine.
 - [shadcn/ui](https://ui.shadcn.com/) — the zinc design tokens the theme
   is built on.

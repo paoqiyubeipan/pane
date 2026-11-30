@@ -159,36 +159,51 @@ pub fn v41_flash_legacy_card(model: &str, ts_ms: i64) -> Option<Price> {
 }
 
 /// 2026-12-01T08:00Z — end of Nov 30 Pacific. Google dates the Gemini 4
-/// Argon intro promo in PT (ai.google.dev/gemini-api/docs/latest-model):
-/// $2 in / $10 out / $0.10 cache read through 2026-11-30, then the
-/// standard $4/$20/$0.20 card argon_list_card enforces over the catalogs.
-pub const ARGON_INTRO_END_MS: i64 = 1_796_112_000_000;
+/// Argon AND Carbon intro promos in PT (ai.google.dev/gemini-api/docs/
+/// latest-model): $2 in / $10 out / $0.10 cache read through 2026-11-30,
+/// then the standard $4/$20/$0.20 card gemini4_list_card enforces over the
+/// catalogs.
+pub const GEMINI4_INTRO_END_MS: i64 = 1_796_112_000_000;
 
 /// The last `/` segment when it spells Gemini 4 Argon — exactly or as
 /// `gemini-4-argon-<suffix>` (effort tails, -fast, dated snapshots),
 /// case-insensitive. Route-agnostic: AIHubMix spellings still match.
 fn argon_segment(model: &str) -> Option<&str> {
+    gemini4_segment(model).filter(|seg| seg.to_lowercase().starts_with("gemini-4-argon"))
+}
+
+/// The last `/` segment when it spells Gemini 4 Argon or Carbon — exactly
+/// or as `gemini-4-(argon|carbon)-<suffix>` (effort tails, -fast, dated
+/// snapshots), case-insensitive. Route-agnostic: AIHubMix spellings still
+/// match.
+fn gemini4_segment(model: &str) -> Option<&str> {
     let seg = model.rsplit('/').next().unwrap_or(model);
     let lower = seg.to_lowercase();
-    (lower == "gemini-4-argon" || lower.starts_with("gemini-4-argon-")).then_some(seg)
+    (lower == "gemini-4-argon"
+        || lower.starts_with("gemini-4-argon-")
+        || lower == "gemini-4-carbon"
+        || lower.starts_with("gemini-4-carbon-"))
+    .then_some(seg)
 }
 
-/// Whether `model` is a Gemini 4 Argon slug on a non-AIHubMix route.
-/// The aihubmix/ spelling is excluded — that gateway bills its own flat
-/// card year-round and must never take the dated Google intro rate.
-fn argon_slug(model: &str) -> bool {
-    if model.to_lowercase().starts_with("aihubmix/") {
+/// Whether `model` takes Google's dated Gemini 4 card. AIHubMix bills
+/// Argon on its own flat card year-round, so the aihubmix/ Argon spelling
+/// is excluded; AIHubMix lists Carbon at Google's own rate
+/// (aihubmix.com/model/gemini-4-carbon: $2 / $10 / $0.10 cache read), so
+/// aihubmix/ Carbon follows the Google card on both sides of the cutoff.
+fn gemini4_google_slug(model: &str) -> bool {
+    if model.to_lowercase().starts_with("aihubmix/") && argon_segment(model).is_some() {
         return false;
     }
-    argon_segment(model).is_some()
+    gemini4_segment(model).is_some()
 }
 
-/// `card` scoped to Google's Gemini 4 Argon slugs on direct/bare routes —
-/// None for other models and AIHubMix-scoped spellings (the gateway bills
-/// its own flat card year-round). A `-fast` slug scales the card by the
-/// supplement's fast multiplier — same as resolve()'s tier pricing.
-fn argon_google_card_in(s: &Store, model: &str, card: Price) -> Option<Price> {
-    if !argon_slug(model) {
+/// `card` scoped to Google's Gemini 4 Argon/Carbon slugs — None for other
+/// models and the AIHubMix Argon spelling (see gemini4_google_slug). A
+/// `-fast` slug scales the card by the supplement's fast multiplier —
+/// same as resolve()'s tier pricing.
+fn gemini4_google_card_in(s: &Store, model: &str, card: Price) -> Option<Price> {
+    if !gemini4_google_slug(model) {
         return None;
     }
     let lower = model.to_lowercase();
@@ -201,53 +216,137 @@ fn argon_google_card_in(s: &Store, model: &str, card: Price) -> Option<Price> {
     Some(scaled_price(&card, fast_tier_mult(s, base)))
 }
 
-/// Google's intro card for Gemini 4 Argon before ARGON_INTRO_END_MS:
+/// Google's intro card for Gemini 4 Argon and Carbon before
+/// GEMINI4_INTRO_END_MS:
 /// $2 in / $10 out / $0.10 cache read; cache write bills at intro input
 /// ($2) since no cache-write rate is published.
-fn argon_intro_card_in(s: &Store, model: &str, ts_ms: i64) -> Option<Price> {
-    if ts_ms >= ARGON_INTRO_END_MS {
+fn gemini4_intro_card_in(s: &Store, model: &str, ts_ms: i64) -> Option<Price> {
+    if ts_ms >= GEMINI4_INTRO_END_MS {
         return None;
     }
-    argon_google_card_in(s, model, Price::flat(2.0, 10.0, 0.10, 2.0))
+    // The `cyber-permissive` SKUs were never on the intro promo — always
+    // the list card (which still applies to them after the cutoff).
+    if cyber_permissive_slug(model) {
+        return None;
+    }
+    gemini4_google_card_in(s, model, Price::flat(2.0, 10.0, 0.10, 2.0))
 }
 
-pub fn argon_intro_card(model: &str, ts_ms: i64) -> Option<Price> {
-    argon_intro_card_in(&store().lock().unwrap(), model, ts_ms)
+/// Gemini 4 Argon/Carbon `-cyber-permissive` spellings — excluded from
+/// the intro promo only.
+fn cyber_permissive_slug(model: &str) -> bool {
+    let seg = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    seg.contains("cyber-permissive")
 }
 
-/// Google's list card for Gemini 4 Argon from ARGON_INTRO_END_MS on:
+pub fn gemini4_intro_card(model: &str, ts_ms: i64) -> Option<Price> {
+    gemini4_intro_card_in(&store().lock().unwrap(), model, ts_ms)
+}
+
+/// Google's list card for Gemini 4 Argon and Carbon from
+/// GEMINI4_INTRO_END_MS on:
 /// $4 in / $20 out / $0.20 cache read, cache write at input. Enforced
 /// over the catalogs, which still carry the intro rate after the promo
 /// ends — the bare baked arm alone would lose to LiteLLM's stale card.
-pub fn argon_list_card(model: &str, ts_ms: i64) -> Option<Price> {
-    if ts_ms < ARGON_INTRO_END_MS {
+pub fn gemini4_list_card(model: &str, ts_ms: i64) -> Option<Price> {
+    if ts_ms < GEMINI4_INTRO_END_MS {
         return None;
     }
-    argon_google_card_in(&store().lock().unwrap(), model, Price::flat(4.0, 20.0, 0.20, 4.0))
-}
-
-/// Devin's own Argon card — the model picker lists $1 in / $5 out /
-/// $0.05 cached input through Nov 30, 2026 (promo ends at
-/// ARGON_INTRO_END_MS, same PT cutoff as Google's). Cache write is
-/// unpublished, so writes bill at intro input. Afterwards Devin follows
-/// Google's list price, so callers fall through to the resolved card.
-/// Only the Devin spend scanner consults this.
-pub fn devin_argon_card(model: &str, ts_ms: i64) -> Option<Price> {
-    if ts_ms >= ARGON_INTRO_END_MS || argon_segment(model).is_none() {
-        return None;
-    }
-    Some(Price::flat(1.0, 5.0, 0.05, 1.0))
+    gemini4_google_card_in(&store().lock().unwrap(), model, Price::flat(4.0, 20.0, 0.20, 4.0))
 }
 
 /// Every effective-dated card: a resolved price that differs by date.
 /// cost_for and the Hermes session splitter consult this before the
 /// resolved card — a bare result is the card in force at ts_ms. Argon
-/// is covered on both sides of the promo: intro before the cutoff, the
-/// enforced list card after it.
+/// and Carbon are covered on both sides of the promo: intro before the
+/// cutoff, the enforced list card after it.
 pub fn dated_card(model: &str, ts_ms: i64) -> Option<Price> {
-    v41_flash_legacy_card(model, ts_ms)
-        .or_else(|| argon_intro_card(model, ts_ms))
-        .or_else(|| argon_list_card(model, ts_ms))
+    // Scope the lock — argon_* re-lock the store themselves.
+    let feed = feed_dated_card(&store().lock().unwrap(), model, ts_ms);
+    feed
+        .or_else(|| v41_flash_legacy_card(model, ts_ms))
+        .or_else(|| gemini4_intro_card(model, ts_ms))
+        .or_else(|| gemini4_list_card(model, ts_ms))
+}
+
+/// A `dated_pricing` feed entry whose window contains `ts_ms` — first
+/// match wins. Slugs normalize like the fast path: last segment
+/// lowercased, `-fast` peeled (card scales by fast_tier_mult), then
+/// effort/mode tails until the entry's model equals what's left.
+/// `exclude_prefixes` keeps gateway spellings on their own card.
+fn feed_dated_card(s: &Store, model: &str, ts_ms: i64) -> Option<Price> {
+    let (entries, fast) = feed_dated_entries(s, model);
+    let e = entries
+        .into_iter()
+        .find(|e| !(e.from.is_some_and(|f| ts_ms < f) || e.until.is_some_and(|u| ts_ms >= u)))?;
+    Some(match &fast {
+        Some(base) => scaled_price(&e.price, fast_tier_mult(s, base)),
+        None => e.price,
+    })
+}
+
+/// The `dated_pricing` entries that can apply to `model` (any window),
+/// in feed order, plus the `-fast` base when the slug is a fast tier.
+fn feed_dated_entries<'a>(s: &'a Store, model: &str) -> (Vec<&'a DatedEntry>, Option<String>) {
+    let lower = model.to_lowercase();
+    let mut stem = lower.rsplit('/').next().unwrap_or(lower.as_str()).to_string();
+    let fast = stem.strip_suffix("-fast").map(|b| b.to_string());
+    if let Some(b) = &fast {
+        stem = b.clone();
+    }
+    while let Some(next) = ["-xhigh", "-light", "-low", "-medium", "-high", "-max", "-ultra"]
+        .iter()
+        .find_map(|suf| stem.strip_suffix(suf))
+    {
+        stem = next.to_string();
+    }
+    let entries = s
+        .dated_pricing
+        .iter()
+        .filter(|e| e.model == stem && !e.exclude_prefixes.iter().any(|p| lower.starts_with(p.as_str())))
+        .collect();
+    (entries, fast)
+}
+
+/// Everything the feed's `dated_pricing` could answer for `model`, as a
+/// stable string — empty when no entry applies. The spend cache records
+/// it per model (cost_for applies dated cards after the lookup probes),
+/// so a feed edit that only touches `dated_pricing` still re-prices the
+/// cached history it affects.
+pub fn dated_feed_fingerprint(model: &str) -> String {
+    let mut s = store().lock().unwrap();
+    if !s.loaded_from_disk {
+        load_from_disk(&mut s);
+    }
+    dated_feed_fingerprint_in(&s, model)
+}
+
+fn dated_feed_fingerprint_in(s: &Store, model: &str) -> String {
+    let (entries, fast) = feed_dated_entries(s, model);
+    let mut out: String = entries
+        .iter()
+        .map(|e| format!("{:?}|{:?}|{:?};", e.from, e.until, e.price))
+        .collect();
+    if let (Some(base), false) = (&fast, out.is_empty()) {
+        out.push_str(&format!("fast={}", fast_tier_mult(s, base)));
+    }
+    out
+}
+
+/// Only two `hy4` spellings take the AIHubMix card: the bare slug
+/// (`hy4`/`HY4` — how Claude Code logs it on AIHubMix's Anthropic
+/// endpoint) and an explicit `aihubmix` prefix (`aihubmix/hy4`,
+/// `aihubmix\u{1}hy4`). `tencent/hy4` is Tencent's own endpoint and
+/// stays on its provider card.
+pub fn aihubmix_hy4_route(model: &str) -> bool {
+    if model.eq_ignore_ascii_case("hy4") {
+        return true;
+    }
+    if let Some(idx) = model.rfind(['/', '\u{1}']) {
+        return model[..idx].eq_ignore_ascii_case("aihubmix")
+            && model[idx + 1..].eq_ignore_ascii_case("hy4");
+    }
+    false
 }
 
 /// The AIHubMix spelling of a model that only reaches the caller through
@@ -257,11 +356,21 @@ pub fn dated_card(model: &str, ts_ms: i64) -> Option<Price> {
 /// its Anthropic endpoint (same published card), and any V4.1 Flash
 /// spelling maps to the gateway slug — the public catalog prices the
 /// bare `deepseek-flash` alias flat with no peak logic, which is wrong.
+/// Tencent's `hy4` — which Claude Code logs bare on that same endpoint —
+/// maps to the `aihubmix/hy4` card (exactly `hy4`; `hy4-preview` is a
+/// different SKU the callers route themselves). `coding-qwen4-max-preview`
+/// is AIHubMix's own Token Plan SKU name, so it always maps to its card.
 /// Everything else is not an AIHubMix route.
 pub fn aihubmix_scoped(model: &str) -> Option<String> {
     let seg = model.rsplit(['/', '\u{1}']).next().unwrap_or(model);
     if seg.eq_ignore_ascii_case("deepseek-flash") {
         return Some("aihubmix/deepseek-v4.1-flash".into());
+    }
+    if seg.eq_ignore_ascii_case("coding-qwen4-max-preview") {
+        return Some("aihubmix/coding-qwen4-max-preview".into());
+    }
+    if aihubmix_hy4_route(model) {
+        return Some("aihubmix/hy4".into());
     }
     if v41_flash_slug(model) {
         return Some(format!("aihubmix/{seg}"));
@@ -283,6 +392,9 @@ pub fn aihubmix_gateway_slug(model: &str) -> String {
     let seg = model.rsplit(['/', '\u{1}']).next().unwrap_or(model);
     if seg.eq_ignore_ascii_case("minimax-m3.1-flash") {
         return "aihubmix/minimax-m3.1-flash".to_string();
+    }
+    if seg.eq_ignore_ascii_case("hy4") {
+        return "aihubmix/hy4".to_string();
     }
     model.to_string()
 }
@@ -319,13 +431,27 @@ pub fn peak_overlap_ms(start_ms: i64, end_ms: i64) -> i64 {
 
 /// The supplement's fast multiplier for a model, 1.0 when none is
 /// published — a fast-flagged request without data bills at standard
-/// rates rather than a guessed premium (Mac behavior).
+/// rates rather than a guessed premium (Mac behavior). Claude Fable/
+/// Mythos 5.2's documented fast tier is a flat 2×, so it is the one
+/// built-in default until the supplement carries it.
 pub fn fast_multiplier(model: &str) -> f64 {
     let s = store().lock().unwrap();
-    s.fast_multipliers.get(model).copied().unwrap_or(1.0)
+    fast_multiplier_in(&s, model)
 }
 
-const SOURCES: [(&str, &str); 3] = [
+fn fast_multiplier_in(s: &Store, model: &str) -> f64 {
+    if let Some(m) = s.fast_multipliers.get(model) {
+        return *m;
+    }
+    if fable52_base(model).is_some() {
+        // The supplement's multiplier for the base (dash or dotted key)
+        // wins; otherwise the documented fast tier is a flat 2×.
+        return fable52_supplement_mult(s, model).unwrap_or(2.0);
+    }
+    1.0
+}
+
+const SOURCES: [(&str, &str); 5] = [
     (
         "litellm",
         "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
@@ -333,11 +459,29 @@ const SOURCES: [(&str, &str); 3] = [
     ("modelsdev", "https://models.dev/api.json"),
     (
         "supplement",
-        "https://robinebers.github.io/openusage/pricing_supplement.json",
+        "https://raw.githubusercontent.com/ItsJazii/pane/main/pricing/supplement.json",
     ),
+    ("openrouter", "https://openrouter.ai/api/v1/models"),
+    ("aihubmix", "https://aihubmix.com/api/v1/models"),
 ];
 const REFRESH_MS: i64 = 24 * 3600 * 1000;
+/// Pane's own pricing feed moves faster than app releases — promos and
+/// dated cards ship there by PR, so it re-fetches more often than the
+/// third-party catalogs.
+const SUPPLEMENT_REFRESH_MS: i64 = 6 * 3600 * 1000;
 const RETRY_MS: i64 = 30 * 60 * 1000;
+
+/// How often `source` is re-fetched: hourly while an unpriced model was
+/// seen (any source), 6 h for Pane's own feed, daily for the rest.
+fn refresh_ms(source: &str, unpriced: bool) -> i64 {
+    if unpriced {
+        3_600_000
+    } else if source == "supplement" {
+        SUPPLEMENT_REFRESH_MS
+    } else {
+        REFRESH_MS
+    }
+}
 /// The catalogs are third-party feeds; a compromised one must not be able
 /// to fill memory (and then the disk cache) with an arbitrarily large
 /// response. Largest legitimate source today is LiteLLM at ~3 MB — 32 MB
@@ -349,10 +493,35 @@ struct Store {
     litellm: HashMap<String, Price>,
     modelsdev: HashMap<String, Price>,
     supplement: HashMap<String, Price>,
+    /// OpenRouter's live model list, keyed by full lowercase id — plus
+    /// last-segment and dot-normalized-segment indexes so `canonical`'s
+    /// own spelling finds its listing. Segment entries keep the
+    /// lexicographically smallest id so picks are deterministic.
+    openrouter: HashMap<String, Price>,
+    openrouter_seg: HashMap<String, Price>,
+    openrouter_dashseg: HashMap<String, Price>,
+    /// AIHubMix's own published model cards, keyed by lowercase model id
+    /// and by its last path segment (`inclusionai/ling-1t` → `ling-1t`).
+    /// Only `aihubmix/…` slugs consult it — the last resort for a row the
+    /// gateway billed that nothing else can price.
+    aihubmix: HashMap<String, Price>,
     fast_multipliers: HashMap<String, f64>,
     alias_rules: Vec<(regex::Regex, String)>,
+    /// Time-windowed cards from Pane's pricing feed (promos / price
+    /// changes that can't wait for an app release).
+    dated_pricing: Vec<DatedEntry>,
     memo: HashMap<String, Option<Price>>,
     loaded_from_disk: bool,
+}
+
+/// One `dated_pricing` entry from Pane's feed: `model` (plain slug)
+/// prices at `price` inside [from, until); either bound may be open.
+struct DatedEntry {
+    model: String,
+    from: Option<i64>,
+    until: Option<i64>,
+    price: Price,
+    exclude_prefixes: Vec<String>,
 }
 
 fn store() -> &'static Mutex<Store> {
@@ -372,6 +541,67 @@ pub fn note_unpriced() {
     UNPRICED_HINT.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Set when a spend scan needed AIHubMix's own catalog (a row the gateway
+/// billed that nothing else prices). The catalog is only downloaded for
+/// installs that use AIHubMix: a key is configured, or this flag is set.
+static AIHUBMIX_WANTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The `aihubmix/<id>` slug that prices `model` on AIHubMix's own
+/// published card — the last resort for a row AIHubMix billed when no
+/// other source knows the model. Marks the catalog as wanted so the next
+/// refresh downloads it. The whole logged id is kept (`vendor/model` →
+/// `aihubmix/vendor/model`): resolve() tries the catalog's exact id
+/// first and only then its last segment, so two vendors sharing a model
+/// name each get their own card. An already-prefixed slug keeps its id.
+pub fn aihubmix_catalog_slug(model: &str) -> String {
+    AIHUBMIX_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let lower = model.to_lowercase();
+    let id = lower
+        .strip_prefix("aihubmix/")
+        .or_else(|| lower.strip_prefix("aihubmix\u{1}"))
+        .unwrap_or(lower.as_str());
+    format!("aihubmix/{id}")
+}
+
+/// Test hook: list `id` in the shared AIHubMix catalog. Callers use ids
+/// no real catalog carries, so parallel tests can't see each other.
+#[cfg(test)]
+pub fn seed_aihubmix_for_test(id: &str, price: Price) {
+    let mut s = store().lock().unwrap();
+    if !s.loaded_from_disk {
+        load_from_disk(&mut s);
+    }
+    s.aihubmix.insert(id.to_lowercase(), price);
+    s.memo.clear();
+}
+
+/// Test hook: give `id` a price in the shared supplement (checked first).
+/// Same rule as above — ids no real source carries.
+#[cfg(test)]
+pub fn seed_price_for_test(id: &str, price: Price) {
+    let mut s = store().lock().unwrap();
+    if !s.loaded_from_disk {
+        load_from_disk(&mut s);
+    }
+    s.supplement.insert(id.to_string(), price);
+    s.memo.clear();
+}
+
+/// Test hook: a lookup over the checked-in supplement (alias rules,
+/// cards) plus `catalog` rows, independent of this machine's cached
+/// downloads — for tests of callers that must not depend on what the
+/// live catalogs happen to hold.
+#[cfg(test)]
+pub fn shipped_feed_lookup_for_test(catalog: &[(&str, Price)]) -> impl Fn(&str) -> Option<Price> {
+    let doc: Value = serde_json::from_str(include_str!("../../pricing/supplement.json")).unwrap();
+    let mut s = Store::default();
+    apply_supplement(&mut s, &doc);
+    s.litellm = catalog.iter().map(|(id, p)| (id.to_string(), *p)).collect();
+    s.loaded_from_disk = true;
+    move |model| resolve(&s, model, 0)
+}
+
 pub fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -382,7 +612,8 @@ pub fn generation() -> u64 {
 /// fingerprinted below — an app update that reprices the same files would
 /// otherwise leave history at the old dollars until upstream happens to
 /// rewrite a catalog.
-const CORRECTIONS_REV: u32 = 24; // 19: Antigravity `-trial` ids (gemini-4-argon-trial) price like the base card; 20: Argon post-intro list card enforced over catalogs; 21: Claude Code deepseek-flash / V4.1 Flash priced on AIHubMix's card; 22: `deepseek/` spellings take the baked official card over models.dev's same-prefix reseller ids; 23: AIHubMix MiniMax M3.1 Flash card; 24: Moonshot Kimi K3.1 Pro + Highspeed cards
+const CORRECTIONS_REV: u32 = 32; // 19: Antigravity `-trial` ids (gemini-4-argon-trial) price like the base card; 20: Argon post-intro list card enforced over catalogs; 21: Claude Code deepseek-flash / V4.1 Flash priced on AIHubMix's card; 22: `deepseek/` spellings take the baked official card over models.dev's same-prefix reseller ids; 23: AIHubMix MiniMax M3.1 Flash card; 24: Moonshot Kimi K3.1 Pro + Highspeed cards; 25: Claude Fable/Mythos 5.2 card + 2× fast mode; 26: AIHubMix Tencent Hy4 card (Claude Code `hy4` rows); 27: Gemini 4 Carbon dated card, Devin Argon at Google's price, OpenRouter source, Pane-owned feed + dated_pricing; 28: AIHubMix Coding Qwen4 Max Preview card; 29: Claude rows with an unpriceable logged model fall back to requestedModel; 30: AIHubMix's own catalog prices gateway-billed rows nothing else knows; 31: qwen4-max-preview / qwen4.0-max-preview estimate card; 32: SWE-2 free card, SWE-2 Max Lightning promo card
+
 
 /// The corrections revision on its own — the spend cache treats a changed
 /// revision as a hard discard (the *code* that prices changed), while a
@@ -456,6 +687,200 @@ fn now_ms() -> i64 {
 // Parsing (each source's shape → HashMap<model, Price> per million tokens)
 // ---------------------------------------------------------------------------
 
+/// OpenRouter's /api/v1/models — same-day listings for brand-new models.
+/// `pricing` rates are per-token decimal strings (numbers accepted too);
+/// keyed by lowercase id. Segment indexes keep the smallest id per last
+/// path segment (and per dot-to-dash normalized segment) so a model
+/// spelled differently upstream still matches deterministically.
+/// Skipped: `:variant` ids (`:free`, `:batch`, `:extended`…), openrouter/
+/// meta ids, negative rates (`openrouter/auto` is "-1"), 0/0 entries and
+/// implausible prices.
+fn parse_openrouter(doc: &Value) -> (HashMap<String, Price>, HashMap<String, Price>, HashMap<String, Price>) {
+    let mut exact = HashMap::new();
+    let mut seg: HashMap<String, (String, Price)> = HashMap::new();
+    let mut dashseg: HashMap<String, (String, Price)> = HashMap::new();
+    let Some(data) = doc.get("data").and_then(Value::as_array) else {
+        return (HashMap::new(), HashMap::new(), HashMap::new());
+    };
+    let plausible = |v: f64| v.is_finite() && (0.0..=MAX_SUPPLEMENT_PRICE).contains(&v);
+    for entry in data {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else { continue };
+        if id.contains(':') || id.starts_with("openrouter/") {
+            continue;
+        }
+        let Some(pricing) = entry.get("pricing") else { continue };
+        let per_tok = |key: &str| {
+            let v = pricing.get(key)?;
+            v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        };
+        let (Some(input), Some(output)) = (per_tok("prompt"), per_tok("completion")) else {
+            continue;
+        };
+        let cache_read = per_tok("input_cache_read").unwrap_or(input);
+        let cache_write = per_tok("input_cache_write").unwrap_or(input);
+        let rates = [input, output, cache_read, cache_write];
+        if !rates.iter().all(|v| v.is_finite() && *v >= 0.0 && plausible(*v)) {
+            continue;
+        }
+        let price = Price::flat(input * 1e6, output * 1e6, cache_read * 1e6, cache_write * 1e6);
+        if price.input <= 0.0 && price.output <= 0.0 {
+            continue;
+        }
+        let key = id.to_lowercase();
+        let last = key.rsplit('/').next().unwrap_or(key.as_str()).to_string();
+        exact.insert(key.clone(), price);
+        // The lexicographically smallest full id wins the segment slot —
+        // deterministic no matter how many vendors list the same tail.
+        seg.entry(last.clone())
+            .and_modify(|(id, p): &mut (String, Price)| {
+                if id.as_str() > key.as_str() { *id = key.clone(); *p = price; }
+            })
+            .or_insert((key.clone(), price));
+        dashseg
+            .entry(last.replace('.', "-"))
+            .and_modify(|(id, p): &mut (String, Price)| {
+                if id.as_str() > key.as_str() { *id = key.clone(); *p = price; }
+            })
+            .or_insert((key, price));
+    }
+    (
+        exact,
+        seg.into_iter().map(|(k, (_, p))| (k, p)).collect(),
+        dashseg.into_iter().map(|(k, (_, p))| (k, p)).collect(),
+    )
+}
+
+/// The price-only projection of an OpenRouter catalog — what
+/// parse_openrouter actually consumes, sorted by id and serialized
+/// deterministically. The live endpoint churns daily in fields pane
+/// never reads and sends no ETag; the disk cache stores this form so a
+/// refresh with no price move writes identical bytes.
+fn compact_openrouter(doc: &Value) -> String {
+    let num = |v: Option<&Value>| -> Option<f64> {
+        v.and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        })
+    };
+    let plausible = |v: f64| v.is_finite() && (0.0..=MAX_SUPPLEMENT_PRICE).contains(&v);
+    let mut rows: Vec<Value> = Vec::new();
+    for e in doc
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = e.get("id").and_then(Value::as_str) else { continue };
+        if id.contains(':') || id.starts_with("openrouter/") {
+            continue;
+        }
+        let Some(pricing) = e.get("pricing") else { continue };
+        let (Some(input), Some(output)) = (
+            num(pricing.get("prompt")),
+            num(pricing.get("completion")),
+        ) else {
+            continue;
+        };
+        let cache_read = num(pricing.get("input_cache_read")).unwrap_or(input);
+        let cache_write = num(pricing.get("input_cache_write")).unwrap_or(input);
+        if !(input >= 0.0 && plausible(input))
+            || !(output >= 0.0 && plausible(output))
+            || !(cache_read >= 0.0 && plausible(cache_read))
+            || !(cache_write >= 0.0 && plausible(cache_write))
+            || (input == 0.0 && output == 0.0)
+        {
+            continue;
+        }
+        rows.push(json!({"id": id, "pricing": {
+            "prompt": input,
+            "completion": output,
+            "input_cache_read": cache_read,
+            "input_cache_write": cache_write,
+        }}));
+    }
+    rows.sort_by(|a, b| {
+        a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or(""))
+    });
+    serde_json::to_string(&json!({"data": rows})).unwrap_or_default()
+}
+
+/// The text-model cards in AIHubMix's public catalog
+/// (aihubmix.com/api/v1/models), sorted by id: (model id, price). Rates
+/// are already USD per million tokens; an unpublished cache rate bills
+/// at input, like the baked AIHubMix arms. Skipped: non-text SKUs (image,
+/// video, embedding… — their `input`/`output` are other units), the
+/// `auto` router, and anything missing or outside the plausible range.
+/// The compact disk form carries no `types`, so an absent field passes.
+fn aihubmix_rows(doc: &Value) -> Vec<(String, Price)> {
+    let num = |v: Option<&Value>| -> Option<f64> {
+        v.and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())))
+    };
+    let plausible = |v: f64| v.is_finite() && (0.0..=MAX_SUPPLEMENT_PRICE).contains(&v);
+    let mut rows: Vec<(String, Price)> = Vec::new();
+    for e in doc.get("data").and_then(Value::as_array).into_iter().flatten() {
+        let Some(id) = e.get("model_id").and_then(Value::as_str) else { continue };
+        if id.is_empty() || id.len() > 128 || id.eq_ignore_ascii_case("auto") {
+            continue;
+        }
+        if let Some(types) = e.get("types").and_then(Value::as_str) {
+            if !types.split(',').any(|t| t.trim() == "llm") {
+                continue;
+            }
+        }
+        let Some(pricing) = e.get("pricing") else { continue };
+        let (Some(input), Some(output)) =
+            (num(pricing.get("input")), num(pricing.get("output")))
+        else {
+            continue;
+        };
+        let cache_read = num(pricing.get("cache_read")).unwrap_or(input);
+        let cache_write = num(pricing.get("cache_write")).unwrap_or(input);
+        if ![input, output, cache_read, cache_write].into_iter().all(plausible) {
+            continue;
+        }
+        rows.push((id.to_string(), Price::flat(input, output, cache_read, cache_write)));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+/// AIHubMix's catalog as a lookup map: every lowercase model id, plus its
+/// last path segment where no full id already claims that key. Rows
+/// arrive sorted, so the smallest id wins any collision deterministically.
+fn parse_aihubmix(doc: &Value) -> HashMap<String, Price> {
+    let rows = aihubmix_rows(doc);
+    let mut out: HashMap<String, Price> = HashMap::new();
+    for (id, price) in &rows {
+        out.entry(id.to_lowercase()).or_insert(*price);
+    }
+    for (id, price) in &rows {
+        let lower = id.to_lowercase();
+        if let Some((_, seg)) = lower.rsplit_once('/') {
+            out.entry(seg.to_string()).or_insert(*price);
+        }
+    }
+    out
+}
+
+/// The price-only projection of AIHubMix's catalog — what parse_aihubmix
+/// consumes, sorted and serialized deterministically (~900 KB of
+/// descriptions and capability flags shrink to the cards). A refresh
+/// with no price move writes identical bytes, like compact_openrouter.
+fn compact_aihubmix(doc: &Value) -> String {
+    let rows: Vec<Value> = aihubmix_rows(doc)
+        .into_iter()
+        .map(|(id, p)| {
+            json!({"model_id": id, "pricing": {
+                "input": p.input,
+                "output": p.output,
+                "cache_read": p.cache_read,
+                "cache_write": p.cache_write,
+            }})
+        })
+        .collect();
+    serde_json::to_string(&json!({"data": rows})).unwrap_or_default()
+}
+
 fn parse_litellm(doc: &Value) -> HashMap<String, Price> {
     let mut out = HashMap::new();
     let Some(obj) = doc.as_object() else { return out };
@@ -521,33 +946,67 @@ fn parse_modelsdev(doc: &Value) -> HashMap<String, Price> {
     out.into_iter().map(|(k, (p, _))| (k, p)).collect()
 }
 
+/// One feed `pricing`/`dated_pricing` price object: required
+/// input/output per-million plus optional cache and tier fields.
+/// `Ok(None)` — no input/output (a `pricing` entry to skip); `Err` —
+/// anything out of range (the entry must be dropped and counted).
+fn feed_card(entry: &Value) -> Result<Option<Price>, ()> {
+    let get = |key: &str| entry.get(key).and_then(Value::as_f64);
+    let (Some(input), Some(output)) =
+        (get("input_per_million"), get("output_per_million"))
+    else {
+        return Ok(None);
+    };
+    let cache_read = get("cache_read_per_million").unwrap_or(input);
+    let cache_write = get("cache_write_per_million").unwrap_or(input);
+    let plausible = |v: f64| v.is_finite() && (0.0..=MAX_SUPPLEMENT_PRICE).contains(&v);
+    // Optional tier fields let the feed carry a full card — an
+    // out-of-range optional value rejects the whole entry.
+    let opt = |key: &str| -> Result<Option<f64>, ()> {
+        match get(key) {
+            Some(v) if plausible(v) => Ok(Some(v)),
+            Some(_) => Err(()),
+            None => Ok(None),
+        }
+    };
+    let cache_write_1h = opt("cache_write_1h_per_million")?;
+    let input_200k = opt("input_above_200k_per_million")?;
+    let output_200k = opt("output_above_200k_per_million")?;
+    let cache_read_200k = opt("cache_read_above_200k_per_million")?;
+    let cache_write_200k = opt("cache_write_above_200k_per_million")?;
+    if ![input, output, cache_read, cache_write].into_iter().all(plausible) {
+        return Err(());
+    }
+    let mut p = Price::flat(input, output, cache_read, cache_write);
+    p.cache_write_1h = cache_write_1h;
+    p.input_200k = input_200k;
+    p.output_200k = output_200k;
+    p.cache_read_200k = cache_read_200k;
+    p.cache_write_200k = cache_write_200k;
+    Ok(Some(p))
+}
+
 fn apply_supplement(store: &mut Store, doc: &Value) {
     store.supplement.clear();
     store.fast_multipliers.clear();
     store.alias_rules.clear();
+    store.dated_pricing.clear();
     // The feed is trusted by URL alone yet outranks both catalogs in
     // resolve(), so every value it hands us is range-checked on the way
     // in; drops are counted and reported once at the end.
     let mut dropped = 0usize;
     if let Some(pricing) = doc.get("pricing").and_then(Value::as_object) {
         for (model, entry) in pricing {
-            let get = |key: &str| entry.get(key).and_then(Value::as_f64);
-            let (Some(input), Some(output)) =
-                (get("input_per_million"), get("output_per_million"))
-            else {
-                continue;
-            };
-            let cache_read = get("cache_read_per_million").unwrap_or(input);
-            let cache_write = get("cache_write_per_million").unwrap_or(input);
-            let plausible = |v: f64| v.is_finite() && (0.0..=MAX_SUPPLEMENT_PRICE).contains(&v);
-            if ![input, output, cache_read, cache_write].into_iter().all(plausible) {
-                dropped += 1;
-                continue;
+            match feed_card(entry) {
+                Ok(Some(p)) => {
+                    store.supplement.insert(model.clone(), p);
+                }
+                Ok(None) => continue,
+                Err(()) => {
+                    dropped += 1;
+                    continue;
+                }
             }
-            store.supplement.insert(
-                model.clone(),
-                Price::flat(input, output, cache_read, cache_write),
-            );
         }
     }
     correct_stale_supplement(&mut store.supplement);
@@ -614,6 +1073,79 @@ fn apply_supplement(store: &mut Store, doc: &Value) {
             }
         }
     }
+    // `dated_pricing`: promo windows / price changes shipped by PR to the
+    // feed itself. Same entry shape as `pricing` plus optional `from`,
+    // `until` (RFC3339; inclusive/exclusive) and `exclude_prefixes`
+    // (case-insensitive, matched on the full slug). `model` is a bare
+    // name — matching compares the slug's last segment only, so gateway
+    // routes are handled with `exclude_prefixes`, not prefixed models.
+    // Anything malformed — bad dates, from >= until, missing input/output,
+    // implausible rates, a model that isn't a plain ASCII slug or
+    // contains `/` — drops that entry.
+    if let Some(entries) = doc.get("dated_pricing").and_then(Value::as_array) {
+        let parse_ms = |v: Option<&Value>| -> Option<Option<i64>> {
+            match v {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|d| Some(d.timestamp_millis())),
+                _ => None,
+            }
+        };
+        for entry in entries.iter().take(256) {
+            let Some(model) = entry.get("model").and_then(Value::as_str) else {
+                dropped += 1;
+                continue;
+            };
+            // A bare name only — matching compares the slug's last
+            // segment, so a `/` in `model` could never match.
+            if model.is_empty()
+                || model.len() > 128
+                || model.contains('/')
+                || !model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                dropped += 1;
+                continue;
+            }
+            let Ok(Some(p)) = feed_card(entry) else {
+                dropped += 1;
+                continue;
+            };
+            let (Some(from), Some(until)) = (
+                parse_ms(entry.get("from")),
+                parse_ms(entry.get("until")),
+            )
+            else {
+                dropped += 1;
+                continue;
+            };
+            if let (Some(f), Some(u)) = (from, until) {
+                if f >= u {
+                    dropped += 1;
+                    continue;
+                }
+            }
+            let exclude_prefixes = entry
+                .get("exclude_prefixes")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|p| p.to_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            store.dated_pricing.push(DatedEntry {
+                model: model.to_lowercase(),
+                from,
+                until,
+                price: p,
+                exclude_prefixes,
+            });
+        }
+    }
     if dropped > 0 {
         eprintln!("[pane] pricing: supplement dropped {dropped} out-of-range entries");
     }
@@ -623,6 +1155,13 @@ fn ingest(store: &mut Store, source: &str, doc: &Value) {
     match source {
         "litellm" => store.litellm = parse_litellm(doc),
         "modelsdev" => store.modelsdev = parse_modelsdev(doc),
+        "aihubmix" => store.aihubmix = parse_aihubmix(doc),
+        "openrouter" => {
+            let (e, seg, dashseg) = parse_openrouter(doc);
+            store.openrouter = e;
+            store.openrouter_seg = seg;
+            store.openrouter_dashseg = dashseg;
+        }
         "supplement" => apply_supplement(store, doc),
         _ => {}
     }
@@ -683,16 +1222,19 @@ pub fn ensure_fresh() {
 
     let mut state = load_state();
     let now = now_ms();
-    let refresh_ms = if UNPRICED_HINT.load(std::sync::atomic::Ordering::Relaxed) {
-        3_600_000 // unpriced models seen: look for catalog updates hourly
-    } else {
-        REFRESH_MS
-    };
+    let unpriced = UNPRICED_HINT.load(std::sync::atomic::Ordering::Relaxed);
+    // AIHubMix's catalog only matters to installs that route through the
+    // gateway — everyone else never contacts aihubmix.com.
+    let aihubmix_wanted = AIHUBMIX_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+        || providers::aihubmix::configured();
     for (source, url) in SOURCES {
+        if source == "aihubmix" && !aihubmix_wanted {
+            continue;
+        }
         let entry = state.get(source).cloned().unwrap_or_else(|| json!({}));
         let fetched_at = entry.get("fetchedAt").and_then(Value::as_i64).unwrap_or(0);
         let failed_at = entry.get("failedAt").and_then(Value::as_i64).unwrap_or(0);
-        let due = now - fetched_at > refresh_ms && now - failed_at > RETRY_MS;
+        let due = now - fetched_at > refresh_ms(source, unpriced) && now - failed_at > RETRY_MS;
         if !due {
             continue;
         }
@@ -743,6 +1285,29 @@ pub fn ensure_fresh() {
             }
             Ok((_, body, new_etag)) => match serde_json::from_str::<Value>(&body) {
                 Ok(doc) => {
+                    // OpenRouter serves no ETag and churns daily in
+                    // fields pane never reads (AIHubMix's catalog churns
+                    // the same way) — store the normalized projection
+                    // and treat identical prices like a 304: no write,
+                    // no ingest, no spend-cache stamp churn.
+                    let compacted = match source {
+                        "openrouter" => Some(compact_openrouter(&doc)),
+                        "aihubmix" => Some(compact_aihubmix(&doc)),
+                        _ => None,
+                    };
+                    let body = if let Some(compacted) = compacted {
+                        let path = dir().join(format!("{source}.json"));
+                        if std::fs::read_to_string(&path).ok().as_deref()
+                            == Some(compacted.as_str())
+                        {
+                            state[source] =
+                                json!({ "etag": new_etag, "fetchedAt": now, "failedAt": 0 });
+                            continue;
+                        }
+                        compacted
+                    } else {
+                        body
+                    };
                     let _ = std::fs::create_dir_all(dir());
                     let _ = std::fs::write(dir().join(format!("{source}.json")), &body);
                     ingest(&mut store().lock().unwrap(), source, &doc);
@@ -799,7 +1364,7 @@ fn fast_tier_mult(s: &Store, base: &str) -> f64 {
             .find_map(|suf| mkey.strip_suffix(suf))
         {
             Some(next) => mkey = next,
-            None => return 2.0,
+            None => return fable52_supplement_mult(s, base).unwrap_or(2.0),
         }
     }
 }
@@ -882,7 +1447,10 @@ fn resolve(s: &Store, model: &str, depth: u8) -> Option<Price> {
                 stem = next;
             }
         }
-        if matches!(stem, "swe-1.7" | "swe-1-7" | "swe-1.6" | "swe-1-6" | "penguin") {
+        if matches!(stem, "swe-1.7" | "swe-1-7" | "swe-1.6" | "swe-1-6" | "penguin")
+            || stem == "swe-2"
+            || stem.starts_with("swe-2-")
+        {
             return resolve(s, base, depth + 1);
         }
         let m = fast_tier_mult(s, base);
@@ -936,11 +1504,61 @@ fn resolve(s: &Store, model: &str, depth: u8) -> Option<Price> {
     if let Some(p) = s.modelsdev.get(&canonical).filter(real) {
         return Some(*p);
     }
+    // Fable/Mythos 5.2 variants (suffixed, dotted, prefixed, dated) defer
+    // to a catalog row for the plain base — an upstream `claude-fable-5-2`
+    // entry outranks the baked card for every spelling, while an exact
+    // variant row still wins above. Only the base itself falls to
+    // builtin_price.
+    if let Some(base) = fable52_base(&canonical) {
+        if base != canonical.as_str() {
+            if let Some(p) = resolve(s, base, depth + 1) {
+                return Some(p);
+            }
+        }
+    }
     // Vendor-documented rates for models the live catalogs haven't learned
     // yet — consulted after every online source so a real catalog entry
     // always wins the moment one ships. Keep this list tiny and sourced.
     if let Some(p) = builtin_price(&canonical) {
         return Some(p);
+    }
+    // OpenRouter lists brand-new models the same day they launch, but its
+    // cards are flat — no long-context or 1h-cache tiers — so it sits
+    // BELOW the hand-verified baked table: baked cards only retire when
+    // LiteLLM or models.dev learn the model. Match exact ids, then the
+    // last path segment, then a dot-normalized segment — each index
+    // already holds the lexicographically smallest listing per tail.
+    //
+    // A row AIHubMix billed (`aihubmix/<id>`) that nothing above knows
+    // also has the gateway's own published card. It is the last
+    // real-rate source — below the baked AIHubMix arms (which carry what
+    // the flat catalog can't) and below OpenRouter — so a price that
+    // already resolved never moves. One exception: a vendor-qualified id
+    // (`aihubmix/beta/novel`) that the gateway lists exactly outranks
+    // OpenRouter's vendor-agnostic segment matches, which could
+    // otherwise hand it another vendor's `novel`.
+    let or_key = canonical.to_lowercase();
+    let or_seg = or_key.rsplit('/').next().unwrap_or(or_key.as_str());
+    let aihubmix_id = or_key.strip_prefix("aihubmix/");
+    let aihubmix_card = |id: &str| {
+        s.aihubmix
+            .get(id)
+            .or_else(|| s.aihubmix.get(id.rsplit('/').next().unwrap_or(id)))
+    };
+    if let Some(p) = s
+        .openrouter
+        .get(&or_key)
+        .or_else(|| {
+            aihubmix_id
+                .filter(|id| id.contains('/'))
+                .and_then(|id| s.aihubmix.get(id))
+                .filter(real)
+        })
+        .or_else(|| s.openrouter_seg.get(or_seg))
+        .or_else(|| s.openrouter_dashseg.get(or_seg.replace('.', "-").as_str()))
+        .or_else(|| aihubmix_id.and_then(aihubmix_card).filter(real))
+    {
+        return Some(*p);
     }
     // DeepSeek ships dated snapshots ("deepseek-v4-pro-0813"): when no
     // source knows the dated form, retry the base slug through the WHOLE
@@ -980,6 +1598,9 @@ fn resolve(s: &Store, model: &str, depth: u8) -> Option<Price> {
         return Some(p);
     }
     if let Some(p) = s.modelsdev.get(&canonical) {
+        return Some(*p);
+    }
+    if let Some(p) = aihubmix_id.and_then(aihubmix_card) {
         return Some(*p);
     }
     // Slug tails no catalog carries under their own name, billed at the
@@ -1071,6 +1692,94 @@ fn kimi_vendor_tail(canonical: &str) -> Option<&str> {
     }
 }
 
+/// Claude Fable 5.2 / Mythos 5.2 (launched 2026-11-09): one shared card —
+/// $8 in / $40 out / $0.20 cache read / $10 5-min write / $16 1h write,
+/// full 1M context at standard price (no >200k tier). Fast mode is a
+/// flat 2×. LiteLLM, models.dev and the supplement don't carry it yet;
+/// sitting in builtin_price means a real catalog entry wins the moment
+/// one ships.
+/// platform.claude.com/docs/en/about-claude/pricing
+fn fable52_card() -> Price {
+    Price { cache_write_1h: Some(16.0), ..Price::flat(8.0, 40.0, 0.20, 10.0) }
+}
+
+/// A supplement fast multiplier for a Fable/Mythos 5.2 spelling's base,
+/// under either its dash or dotted key.
+fn fable52_supplement_mult(s: &Store, model: &str) -> Option<f64> {
+    let base = fable52_base(model)?;
+    s.fast_multipliers
+        .get(base)
+        .or_else(|| s.fast_multipliers.get(base.replace("5-2", "5.2").as_str()))
+        .copied()
+}
+
+/// The canonical dash base for Claude Fable/Mythos 5.2 spellings across
+/// gateway spellings (`anthropic/…`, `vertex_ai/…@default`, Bedrock
+/// `us.anthropic.…-v1:0`, `[1m]`, dated `-20261109` snapshots, effort
+/// tails, Cursor's `Fable 5.2 (Auto)` prose). `-fast` is deliberately
+/// NOT stripped — resolve()'s `-fast` arm owns the 2× tier. `5`, `5.1`,
+/// `5-1`, `5-20`, `5.25` etc. must not match.
+fn fable52_base(model: &str) -> Option<&'static str> {
+    let mut m = model.to_ascii_lowercase();
+    let last = m.rsplit('/').next().unwrap_or(&m).to_string();
+    m = last;
+    // Cursor-style prose: "fable 5.2" / "claude mythos 5.2" (+ optional
+    // " (Auto)") — spaces instead of dashes.
+    let bare = m.split(" (").next().unwrap_or(&m).trim().to_string();
+    match bare.as_str() {
+        "fable 5.2" | "claude fable 5.2" => return Some("claude-fable-5-2"),
+        "mythos 5.2" | "claude mythos 5.2" => return Some("claude-mythos-5-2"),
+        _ => {}
+    }
+    // Bedrock prefixes: [region.]anthropic.claude-…
+    for region in ["us.", "eu.", "apac.", "global.", "us-gov."] {
+        if let Some(rest) = m.strip_prefix(region) {
+            m = rest.to_string();
+            break;
+        }
+    }
+    if let Some(rest) = m.strip_prefix("anthropic.") {
+        m = rest.to_string();
+    }
+    // Vertex `@default`, Bedrock `-vN:M`, context tag `[1m]`.
+    if let Some(at) = m.find('@') {
+        m.truncate(at);
+    }
+    if let Some(b) = m.find("[1m]") {
+        m.truncate(b);
+    }
+    if let Some(idx) = m.rfind("-v") {
+        let tail = &m[idx + 2..];
+        if tail.chars().all(|c| c.is_ascii_digit() || c == ':') && tail.contains(':') {
+            m.truncate(idx);
+        }
+    }
+    // Effort / reasoning tails repeat on some gateways.
+    loop {
+        match [
+            "-xhigh", "-light", "-low", "-medium", "-high", "-max", "-ultra", "-thinking",
+        ]
+        .iter()
+        .find_map(|suf| m.strip_suffix(suf))
+        {
+            Some(next) => m = next.to_string(),
+            None => break,
+        }
+    }
+    // One trailing 8-digit date stamp.
+    if m.len() > 9 && m.as_bytes()[m.len() - 9] == b'-' {
+        let d = &m[m.len() - 8..];
+        if d.chars().all(|c| c.is_ascii_digit()) {
+            m.truncate(m.len() - 9);
+        }
+    }
+    match m.as_str() {
+        "claude-fable-5-2" | "claude-fable-5.2" => Some("claude-fable-5-2"),
+        "claude-mythos-5-2" | "claude-mythos-5.2" => Some("claude-mythos-5-2"),
+        _ => None,
+    }
+}
+
 fn builtin_price(canonical: &str) -> Option<Price> {
     // Gateways prefix the vendor slug (`xai/grok-4.6`, `deepseek/…`,
     // `accounts/fireworks/models/deepseek-v4-pro`). Peel to the last
@@ -1080,8 +1789,15 @@ fn builtin_price(canonical: &str) -> Option<Price> {
     if let Some(p) = kimi_vendor_price(canonical) {
         return Some(p);
     }
+    if fable52_base(canonical).is_some_and(|b| b == canonical) {
+        return Some(fable52_card());
+    }
     match canonical {
         "aihubmix/hy4-preview" => return Some(Price::flat(0.845, 2.535, 0.04225, 0.845)),
+        // AihubMix Tencent Hy4 (aihubmix.com/model/hy4): $0.8823 in /
+        // $2.647 out / $0.4412 cache read; no published cache write →
+        // billed at the input rate like the other AihubMix arms.
+        "aihubmix/hy4" => return Some(Price::flat(0.8823, 2.647, 0.4412, 0.8823)),
         "aihubmix/qwen3.8-flash" => {
             return Some(Price::flat(0.1126, 0.380025, 0.014075, 0.175937));
         }
@@ -1098,6 +1814,12 @@ fn builtin_price(canonical: &str) -> Option<Price> {
         // write → billed at the input rate like the other AihubMix arms.
         "aihubmix/minimax-m3.1-flash" => {
             return Some(Price::flat(0.165, 0.66, 0.0165, 0.165));
+        }
+        // AihubMix Coding Qwen4 Max Preview
+        // (aihubmix.com/model/coding-qwen4-max-preview): $0.353 in /
+        // $1.059 out / $0.0441 cache read / $0.4412 cache write.
+        "aihubmix/coding-qwen4-max-preview" => {
+            return Some(Price::flat(0.353, 1.059, 0.0441, 0.4412));
         }
         _ => {}
     }
@@ -1163,6 +1885,17 @@ fn builtin_price(canonical: &str) -> Option<Price> {
         // output $6, implicit cache read $0.25, explicit cache write $2.50.
         // Public catalogs still carry 0/0 placeholders for these slugs.
         "qwen3.8-max" | "qwen3.8-max-preview" => Some(Price::flat(2.0, 6.0, 0.25, 2.5)),
+        // Qwen4 Max Preview is Token Plan only (QwenCloud docs, preview
+        // 2026-11-11 → 11-25): Alibaba publishes no per-token price and
+        // the plan's Credits cost per request isn't published either. As
+        // an API-equivalent estimate, AIHubMix's card for the same Token
+        // Plan model (aihubmix.com/model/coding-qwen4-max-preview): $0.353
+        // in / $1.059 out / $0.0441 cache read / $0.4412 cache write.
+        // `qwen4.0-max-preview` is Alibaba's billing alias — Qwen Code's
+        // ledger logs that spelling.
+        "qwen4-max-preview" | "qwen4.0-max-preview" => {
+            Some(Price::flat(0.353, 1.059, 0.0441, 0.4412))
+        }
         // Grok 4.6, released 2026-08-12 — docs.x.ai/docs/pricing (USD/MTok):
         // $2 in / $0.50 cached / $6 out; prompts ≥200k bill $4 / $1 / $12
         // for the WHOLE request (xAI's long-context rule matches
@@ -1206,11 +1939,18 @@ fn builtin_price(canonical: &str) -> Option<Price> {
         // tier): $4.00 in / $20.00 out / $0.20 cache read, matching
         // Google's standard post-intro list ($4/$20, cached input 95%
         // off). Google's direct intro promo is $2/$10/$0.10 through
-        // 2026-11-30 PT — dated_card()/argon_intro_card() overlay it for
+        // 2026-11-30 PT — dated_card()/gemini4_intro_card() overlay it for
         // bare routes, while AIHubMix traffic is scoped to this spelling
         // (aihubmix_scoped) so the gateway always bills $4/$20. Cache
         // write is unpublished, so writes bill at input.
         "gemini-4-argon" => Some(Price::flat(4.0, 20.0, 0.20, 4.0)),
+        // Gemini 4 Carbon — Google's standard list card ($4 / $20 / $0.20
+        // cache read from 2026-12-01; cloud.google.com/model-garden/
+        // pricing). A base card so lookup() answers before any catalog
+        // learns Carbon; dated_card()/gemini4_intro_card() overlay the
+        // $2/$10/$0.10 intro rate before the cutoff. Cache write is
+        // unpublished, so writes bill at input.
+        "gemini-4-carbon" => Some(Price::flat(4.0, 20.0, 0.20, 4.0)),
         // Cognition SWE / Penguin — LiteLLM Cognition cost map
         // (docs.litellm.ai/docs/providers/cognition) and Devin's
         // in-app rate card: $0.50 / $2.50 / $0.20 cache read. Cache
@@ -1224,6 +1964,13 @@ fn builtin_price(canonical: &str) -> Option<Price> {
         "swe-1.7-lightning" | "swe-1-7-lightning" => {
             Some(Price::flat(2.50, 12.50, 1.00, 2.50))
         }
+        // Cognition SWE-2 (Windsurf model picker rate card, 2026-11):
+        // SWE-2 is free and SWE-2 Flash is free for now — a 0/0 card
+        // keeps them "free", never unpriced. SWE-2 Max Lightning bills
+        // $1 in / $5 out / $0.10 cache read at the promo rate ("83% off
+        // until 2027-01-01"); cache write unpublished → bills at input.
+        "swe-2" | "swe-2-flash" => Some(Price::flat(0.0, 0.0, 0.0, 0.0)),
+        "swe-2-max-lightning" => Some(Price::flat(1.0, 5.0, 0.10, 1.0)),
         // StepFun Step Plan (platform.stepfun.ai pricing, USD/MTok):
         // step-3.7-flash $0.20 in / $1.15 out / $0.04 cache hit;
         // step-3.5-flash (+ the -2603 dated SKU) $0.10 / $0.30 / $0.02.
@@ -1510,6 +2257,8 @@ mod tests {
     fn aihubmix_hy4_and_qwen38_flash_launch_prices_stay_scoped() {
         let store = super::Store::default();
         for slug in [
+            "hy4",
+            "tencent/hy4",
             "hy4-preview",
             "tencent/hy4-preview",
             "qwen3.8-flash",
@@ -1518,6 +2267,11 @@ mod tests {
             assert!(super::resolve(&store, slug, 0).is_none(), "{slug}");
         }
 
+        let hy4 = super::resolve(&store, "aihubmix/hy4", 0).unwrap();
+        assert_eq!(
+            (hy4.input, hy4.output, hy4.cache_read, hy4.cache_write),
+            (0.8823, 2.647, 0.4412, 0.8823)
+        );
         let hy4 = super::resolve(&store, "aihubmix/hy4-preview", 0).unwrap();
         assert_eq!((hy4.input, hy4.output, hy4.cache_read), (0.845, 2.535, 0.04225));
         let qwen = super::resolve(&store, "aihubmix/qwen3.8-flash", 0).unwrap();
@@ -1632,10 +2386,10 @@ mod tests {
     }
 
     #[test]
-    fn argon_intro_card_is_dated_and_route_scoped() {
+    fn gemini4_intro_card_is_dated_and_route_scoped() {
         let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
         for slug in ["gemini-4-argon", "google/gemini-4-argon", "gemini-4-argon-high"] {
-            let p = super::argon_intro_card(slug, ms("2026-10-14T12:00:00Z"))
+            let p = super::gemini4_intro_card(slug, ms("2026-10-14T12:00:00Z"))
                 .unwrap_or_else(|| panic!("{slug} should intro-price"));
             assert_eq!(
                 (p.input, p.output, p.cache_read, p.cache_write),
@@ -1644,14 +2398,14 @@ mod tests {
             );
         }
         // AIHubMix routes keep the gateway card even during the promo.
-        assert!(super::argon_intro_card("aihubmix/gemini-4-argon", ms("2026-10-14T12:00:00Z")).is_none());
+        assert!(super::gemini4_intro_card("aihubmix/gemini-4-argon", ms("2026-10-14T12:00:00Z")).is_none());
         // The promo ends 2026-11-30 PT = 2026-12-01T08:00Z.
-        assert!(super::argon_intro_card("gemini-4-argon", ms("2026-12-01T07:59:59Z")).is_some());
-        assert!(super::argon_intro_card("gemini-4-argon", ms("2026-12-01T08:00:00Z")).is_none());
-        assert!(super::argon_intro_card("gemini-4-argon", ms("2026-12-05T00:00:00Z")).is_none());
+        assert!(super::gemini4_intro_card("gemini-4-argon", ms("2026-12-01T07:59:59Z")).is_some());
+        assert!(super::gemini4_intro_card("gemini-4-argon", ms("2026-12-01T08:00:00Z")).is_none());
+        assert!(super::gemini4_intro_card("gemini-4-argon", ms("2026-12-05T00:00:00Z")).is_none());
         // Other models never take the intro card.
-        assert!(super::argon_intro_card("gemini-4-flash", ms("2026-10-14T12:00:00Z")).is_none());
-        assert!(super::argon_intro_card("gpt-6.1-sol", ms("2026-10-14T12:00:00Z")).is_none());
+        assert!(super::gemini4_intro_card("gemini-4-flash", ms("2026-10-14T12:00:00Z")).is_none());
+        assert!(super::gemini4_intro_card("gpt-6.1-sol", ms("2026-10-14T12:00:00Z")).is_none());
         // dated_card exposes the override to the spend paths on both
         // sides of the promo: intro inside the window, the enforced
         // list card after it.
@@ -1662,12 +2416,12 @@ mod tests {
     }
 
     #[test]
-    fn argon_list_card_is_dated_and_route_scoped() {
+    fn gemini4_list_card_is_dated_and_route_scoped() {
         let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
         // From the PT cutoff on the list card is enforced — the catalogs
         // still carry the intro rate then, so this must not defer to them.
         for slug in ["gemini-4-argon", "google/gemini-4-argon", "gemini-4-argon-high"] {
-            let p = super::argon_list_card(slug, ms("2026-12-01T08:00:00Z"))
+            let p = super::gemini4_list_card(slug, ms("2026-12-01T08:00:00Z"))
                 .unwrap_or_else(|| panic!("{slug} should list-price"));
             assert_eq!(
                 (p.input, p.output, p.cache_read, p.cache_write),
@@ -1676,22 +2430,50 @@ mod tests {
             );
         }
         // Inside the promo the intro card applies instead.
-        assert!(super::argon_list_card("gemini-4-argon", ms("2026-12-01T07:59:59Z")).is_none());
+        assert!(super::gemini4_list_card("gemini-4-argon", ms("2026-12-01T07:59:59Z")).is_none());
         // AIHubMix keeps its flat gateway card year-round.
-        assert!(super::argon_list_card("aihubmix/gemini-4-argon", ms("2026-12-05T00:00:00Z")).is_none());
+        assert!(super::gemini4_list_card("aihubmix/gemini-4-argon", ms("2026-12-05T00:00:00Z")).is_none());
         // Other models never take it.
-        assert!(super::argon_list_card("gemini-4-flash", ms("2026-12-05T00:00:00Z")).is_none());
+        assert!(super::gemini4_list_card("gemini-4-flash", ms("2026-12-05T00:00:00Z")).is_none());
     }
 
+    /// Devin bills Argon and Carbon at Google's price — no separate
+    /// Devin card exists; turns price via dated_card's Google overlay.
+    /// (devin_cost asserts the same numbers end-to-end in spend.rs.)
     #[test]
-    fn devin_argon_card_is_dated_and_model_scoped() {
+    fn gemini4_cards_cover_argon_and_carbon_by_date() {
         let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
-        let p = super::devin_argon_card("gemini-4-argon", ms("2026-10-14T12:00:00Z")).unwrap();
-        assert_eq!((p.input, p.output, p.cache_read, p.cache_write), (1.0, 5.0, 0.05, 1.0));
-        // Promo ends 2026-11-30 PT = 2026-12-01T08:00Z.
-        assert!(super::devin_argon_card("gemini-4-argon", ms("2026-12-01T07:59:59Z")).is_some());
-        assert!(super::devin_argon_card("gemini-4-argon", ms("2026-12-01T08:00:00Z")).is_none());
-        assert!(super::devin_argon_card("gpt-6.1-sol", ms("2026-10-14T12:00:00Z")).is_none());
+        for m in ["gemini-4-argon", "gemini-4-carbon"] {
+            let p = super::gemini4_intro_card(m, ms("2026-10-14T12:00:00Z"))
+                .unwrap_or_else(|| panic!("{m}"));
+            assert_eq!((p.input, p.output, p.cache_read), (2.0, 10.0, 0.1), "{m}");
+            // Promo ends 2026-11-30 PT = 2026-12-01T08:00Z.
+            assert!(super::gemini4_intro_card(m, ms("2026-12-01T07:59:59Z")).is_some());
+            assert!(super::gemini4_intro_card(m, ms("2026-12-01T08:00:00Z")).is_none());
+            let p = super::gemini4_list_card(m, ms("2026-12-05T00:00:00Z"))
+                .unwrap_or_else(|| panic!("{m}"));
+            assert_eq!((p.input, p.output, p.cache_read), (4.0, 20.0, 0.2), "{m}");
+        }
+        assert!(super::gemini4_intro_card("gpt-6.1-sol", ms("2026-10-14T12:00:00Z")).is_none());
+    }
+
+    /// `hy4` prices on the AIHubMix card only when Claude Code logged it
+    /// bare or explicitly AIHubMix-prefixed — `tencent/hy4` is Tencent's
+    /// own endpoint and must not take the gateway rate.
+    #[test]
+    fn aihubmix_scoped_hy4_needs_a_bare_or_aihubmix_spelling() {
+        assert_eq!(super::aihubmix_scoped("hy4").as_deref(), Some("aihubmix/hy4"));
+        assert_eq!(super::aihubmix_scoped("HY4").as_deref(), Some("aihubmix/hy4"));
+        assert_eq!(
+            super::aihubmix_scoped("aihubmix/hy4").as_deref(),
+            Some("aihubmix/hy4")
+        );
+        assert!(super::aihubmix_scoped("tencent/hy4").is_none());
+        assert!(super::aihubmix_scoped("hy4-preview").is_none());
+        // Verified-AIHubMix callers (pi/omp, DSH routes) still map any
+        // prefixed hy4 spelling to the gateway SKU.
+        assert_eq!(super::aihubmix_gateway_slug("tencent/hy4"), "aihubmix/hy4");
+        assert_eq!(super::aihubmix_gateway_slug("HY4"), "aihubmix/hy4");
     }
 
     #[test]
@@ -1716,6 +2498,30 @@ mod tests {
         );
         assert!(super::aihubmix_scoped("qwen3.8-max").is_none());
         assert!(super::aihubmix_scoped("google/qwen3.8-max").is_none());
+    }
+
+    #[test]
+    fn aihubmix_coding_qwen4_max_preview_card_and_slug() {
+        let store = super::Store::default();
+        let p = super::resolve(&store, "aihubmix/coding-qwen4-max-preview", 0).unwrap();
+        assert_eq!(
+            (p.input, p.output, p.cache_read, p.cache_write),
+            (0.353, 1.059, 0.0441, 0.4412)
+        );
+        for model in [
+            "coding-qwen4-max-preview",
+            "Coding-Qwen4-Max-Preview",
+            "aihubmix/coding-qwen4-max-preview",
+        ] {
+            assert_eq!(
+                super::aihubmix_scoped(model).as_deref(),
+                Some("aihubmix/coding-qwen4-max-preview"),
+                "{model}"
+            );
+            assert_eq!(super::aihubmix_gateway_slug(model), "aihubmix/coding-qwen4-max-preview");
+        }
+        // Alibaba's own preview slug stays off the gateway card.
+        assert!(super::aihubmix_scoped("qwen4-max-preview").is_none());
     }
 
     #[test]
@@ -1770,6 +2576,18 @@ mod tests {
         // Other deepseek slugs are not AIHubMix routes.
         assert!(super::aihubmix_scoped("deepseek-v4-flash").is_none());
         assert!(super::aihubmix_scoped("deepseek-v4-pro").is_none());
+        // Tencent Hy4 — exactly `hy4` on a verified AIHubMix route takes
+        // the gateway card; the `-preview` SKU stays unrouted (hermes
+        // maps it to `aihubmix/hy4-preview` itself).
+        assert_eq!(
+            super::aihubmix_scoped("hy4").as_deref(),
+            Some("aihubmix/hy4")
+        );
+        assert_eq!(
+            super::aihubmix_scoped("HY4").as_deref(),
+            Some("aihubmix/hy4")
+        );
+        assert!(super::aihubmix_scoped("hy4-preview").is_none());
     }
 
     #[test]
@@ -1777,12 +2595,12 @@ mod tests {
         let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
         let mut store = super::Store::default();
         // Default multiplier (2.0): the -fast slug's intro card scales.
-        let p = super::argon_intro_card_in(&store, "gemini-4-argon-fast", ms("2026-10-14T12:00:00Z"))
+        let p = super::gemini4_intro_card_in(&store, "gemini-4-argon-fast", ms("2026-10-14T12:00:00Z"))
             .expect("argon-fast should intro-price");
         assert_eq!((p.input, p.output, p.cache_read, p.cache_write), (4.0, 20.0, 0.20, 4.0));
         // A published 1.5 multiplier scales every rate.
         store.fast_multipliers.insert("gemini-4-argon".into(), 1.5);
-        let p = super::argon_intro_card_in(&store, "gemini-4-argon-fast", ms("2026-10-14T12:00:00Z"))
+        let p = super::gemini4_intro_card_in(&store, "gemini-4-argon-fast", ms("2026-10-14T12:00:00Z"))
             .expect("argon-fast should intro-price");
         for (got, want) in [
             (p.input, 3.0),
@@ -1793,7 +2611,7 @@ mod tests {
             assert!((got - want).abs() < 1e-9, "{got} != {want}");
         }
         // Non-fast Argon is unscaled.
-        let p = super::argon_intro_card_in(&store, "gemini-4-argon", ms("2026-10-14T12:00:00Z"))
+        let p = super::gemini4_intro_card_in(&store, "gemini-4-argon", ms("2026-10-14T12:00:00Z"))
             .expect("argon should intro-price");
         assert_eq!((p.input, p.output, p.cache_read, p.cache_write), (2.0, 10.0, 0.10, 2.0));
     }
@@ -1829,6 +2647,36 @@ mod tests {
             assert_eq!(
                 (p.input, p.output, p.cache_read, p.cache_write),
                 (2.50, 12.50, 1.00, 2.50),
+                "{slug}"
+            );
+        }
+    }
+
+    #[test]
+    fn swe2_free_and_lightning_promo_cards() {
+        let store = super::Store::default();
+        // Free models price at $0 — never an unpriced ⚠. Effort tails
+        // and Devin's `-fast` mode stay on the free card.
+        for slug in ["swe-2", "swe-2-flash", "swe-2-flash-high", "swe-2-fast"] {
+            let p = super::resolve(&store, slug, 0)
+                .unwrap_or_else(|| panic!("{slug} did not price"));
+            assert_eq!(
+                (p.input, p.output, p.cache_read, p.cache_write),
+                (0.0, 0.0, 0.0, 0.0),
+                "{slug}"
+            );
+        }
+        // Max Lightning's promo card; `-fast` is Devin's mode, not a 2× SKU.
+        for slug in [
+            "swe-2-max-lightning",
+            "swe-2-max-lightning-fast",
+            "cognition/swe-2-max-lightning",
+        ] {
+            let p = super::resolve(&store, slug, 0)
+                .unwrap_or_else(|| panic!("{slug} did not price"));
+            assert_eq!(
+                (p.input, p.output, p.cache_read, p.cache_write),
+                (1.0, 5.0, 0.10, 1.0),
                 "{slug}"
             );
         }
@@ -2172,4 +3020,595 @@ mod tests {
             eprintln!("{line:.200}");
         }
     }
+
+    #[test]
+    fn fable52_builtin_card_covers_every_spelling() {
+        let s = super::Store::default();
+        for m in [
+            "claude-fable-5-2",
+            "claude-fable-5.2",
+            "claude-fable-5-2-xhigh",
+            "claude-fable-5-2-20261109",
+            "anthropic/claude-fable-5-2",
+            "us.anthropic.claude-fable-5-2-v1:0",
+            "vertex_ai/claude-fable-5-2@default",
+            "claude-fable-5.2-thinking-high",
+            "claude-fable-5-2[1m]",
+            "claude-mythos-5-2",
+            "Fable 5.2 (Auto)",
+        ] {
+            let p = super::resolve(&s, m, 0).unwrap_or_else(|| panic!("{m} unpriced"));
+            assert_eq!((p.input, p.output, p.cache_read, p.cache_write), (8.0, 40.0, 0.2, 10.0), "{m}");
+            assert_eq!(p.cache_write_1h, Some(16.0), "{m}");
+            assert_eq!(p.input_200k, None, "{m}");
+        }
+    }
+
+    #[test]
+    fn fable52_fast_bills_two_x() {
+        let s = super::Store::default();
+        let p = super::resolve(&s, "claude-fable-5-2-xhigh-fast", 0).unwrap();
+        assert_eq!((p.input, p.output, p.cache_read, p.cache_write), (16.0, 80.0, 0.4, 20.0));
+        assert_eq!(p.cache_write_1h, Some(32.0));
+    }
+
+    #[test]
+    fn fable52_lookalikes_stay_unpriced() {
+        let s = super::Store::default();
+        for m in [
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-fable-5-20",
+            "claude-fable-5-21",
+            "claude-fable-5.25",
+            "claude-opus-5-5",
+        ] {
+            assert!(super::resolve(&s, m, 0).is_none(), "{m} must not price");
+        }
+    }
+
+    #[test]
+    fn fable52_catalog_entry_outranks_the_builtin() {
+        let mut s = super::Store::default();
+        s.litellm
+            .insert("claude-fable-5-2".into(), super::Price::flat(1.0, 2.0, 0.1, 1.5));
+        let p = super::resolve(&s, "claude-fable-5-2", 0).unwrap();
+        assert_eq!((p.input, p.output, p.cache_read, p.cache_write), (1.0, 2.0, 0.1, 1.5));
+    }
+
+    #[test]
+    fn fable52_fast_multiplier_is_2x_unless_the_supplement_speaks() {
+        let mut s = super::Store::default();
+        assert_eq!(super::fast_multiplier_in(&s, "claude-fable-5-2"), 2.0);
+        assert_eq!(super::fast_multiplier_in(&s, "claude-opus-9"), 1.0);
+        s.fast_multipliers.insert("claude-fable-5-2".into(), 3.0);
+        assert_eq!(super::fast_multiplier_in(&s, "claude-fable-5-2"), 3.0);
+        // A suffixed spelling reads the base's multiplier; the dotted
+        // supplement key works too.
+        assert_eq!(super::fast_multiplier_in(&s, "claude-fable-5-2-xhigh"), 3.0);
+        let mut s2 = super::Store::default();
+        s2.fast_multipliers.insert("claude-fable-5.2".into(), 2.5);
+        assert_eq!(super::fast_multiplier_in(&s2, "claude-fable-5-2-high"), 2.5);
+    }
+
+    /// A catalog row for the plain base outranks the baked card for every
+    /// variant spelling — the builtin self-retires for the whole family.
+    #[test]
+    fn fable52_variants_defer_to_a_catalog_base() {
+        let mut s = super::Store::default();
+        s.litellm
+            .insert("claude-fable-5-2".into(), super::Price::flat(9.0, 45.0, 0.3, 11.0));
+        for m in [
+            "claude-fable-5-2-xhigh",
+            "claude-fable-5.2",
+            "anthropic/claude-fable-5-2",
+            "claude-fable-5-2-20261109",
+        ] {
+            let p = super::resolve(&s, m, 0).unwrap_or_else(|| panic!("{m} unpriced"));
+            assert_eq!((p.input, p.output), (9.0, 45.0), "{m}");
+        }
+        let fast = super::resolve(&s, "claude-fable-5-2-xhigh-fast", 0).unwrap();
+        assert_eq!((fast.input, fast.output), (18.0, 90.0));
+        // An exact-variant catalog row still outranks the base for that
+        // variant.
+        s.litellm
+            .insert("claude-fable-5-2-xhigh".into(), super::Price::flat(7.0, 35.0, 0.2, 9.0));
+        let p = super::resolve(&s, "claude-fable-5-2-xhigh", 0).unwrap();
+        assert_eq!((p.input, p.output), (7.0, 35.0));
+    }
+
+    /// The `-fast` SKU arm honors the same supplement fallback as
+    /// fast_multiplier_in: a dotted supplement key scales the whole card.
+    #[test]
+    fn fable52_fast_sku_reads_the_supplement_fallback() {
+        let mut s = super::Store::default();
+        s.fast_multipliers.insert("claude-fable-5.2".into(), 2.5);
+        for m in ["claude-fable-5-2-fast", "claude-fable-5-2-xhigh-fast"] {
+            let p = super::resolve(&s, m, 0).unwrap_or_else(|| panic!("{m} unpriced"));
+            assert_eq!((p.input, p.output), (20.0, 100.0), "{m}");
+        }
+        assert_eq!(super::fast_multiplier_in(&s, "claude-fable-5-2"), 2.5);
+        let empty = super::Store::default();
+        let p = super::resolve(&empty, "claude-fable-5-2-fast", 0).unwrap();
+        assert_eq!((p.input, p.output), (16.0, 80.0));
+    }
+
+    /// `-fast` on the Fable/Mythos 5.2 bases prices at 2× through the
+    /// existing fast arm (Devin keeps the SKU after reordering).
+    #[test]
+    fn fable52_base_fast_spellings_price_two_x() {
+        let s = super::Store::default();
+        for m in ["claude-fable-5-2-fast", "claude-mythos-5-2-fast"] {
+            let p = super::resolve(&s, m, 0).unwrap_or_else(|| panic!("{m} unpriced"));
+            assert_eq!((p.input, p.output), (16.0, 80.0), "{m}");
+        }
+    }
+
+    // ---------- OpenRouter source ----------
+
+    #[test]
+    fn parse_openrouter_rates_strings_and_numbers() {
+        let doc = serde_json::json!({"data": [
+            {"id": "google/gemini-4-carbon", "pricing": {
+                "prompt": "0.000002", "completion": "0.00001",
+                "input_cache_read": "0.0000001", "input_cache_write": "0.0000001875"}},
+            {"id": "anthropic/claude-fable-5.2", "pricing": {
+                "prompt": 0.000008, "completion": 0.00004,
+                "input_cache_read": 0.0000002, "input_cache_write": 0.00001}},
+            {"id": "openai/miss-cache", "pricing": {
+                "prompt": "0.000001", "completion": "0.000002"}},
+        ]});
+        let (exact, seg, _) = super::parse_openrouter(&doc);
+        let c = &exact["google/gemini-4-carbon"];
+        assert_eq!((c.input, c.output, c.cache_write), (2.0, 10.0, 0.1875));
+        assert!((c.cache_read - 0.1).abs() < 1e-9);
+        let f = &exact["anthropic/claude-fable-5.2"];
+        assert_eq!((f.input, f.output, f.cache_write), (8.0, 40.0, 10.0));
+        assert!((f.cache_read - 0.2).abs() < 1e-9);
+        // Missing cache fields fall back to input.
+        let m = &exact["openai/miss-cache"];
+        assert_eq!((m.cache_read, m.cache_write), (1.0, 1.0));
+        assert_eq!(seg.len(), 3);
+    }
+
+    #[test]
+    fn parse_openrouter_skips_variants_meta_negative_and_free() {
+        let doc = serde_json::json!({"data": [
+            {"id": "x/a:free", "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "x/a:batch", "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
+            {"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}},
+            {"id": "x/negative", "pricing": {"prompt": "-0.000001", "completion": "0.000002"}},
+            {"id": "x/zero", "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "x/implausible", "pricing": {"prompt": "99999", "completion": "0.1"}},
+        ]});
+        let (exact, seg, dashseg) = super::parse_openrouter(&doc);
+        assert!(exact.is_empty() && seg.is_empty() && dashseg.is_empty());
+    }
+
+    #[test]
+    fn openrouter_resolves_segment_and_dot_spellings() {
+        let mut s = super::Store::default();
+        let doc = serde_json::json!({"data": [
+            {"id": "acme/brand-new-model", "pricing": {
+                "prompt": "0.000002", "completion": "0.00001"}},
+            {"id": "acme/foo-1.5", "pricing": {
+                "prompt": "0.000008", "completion": "0.00004"}},
+            {"id": "zzz/brand-new-model", "pricing": {
+                "prompt": "0.000007", "completion": "0.00003"}},
+        ]});
+        super::ingest(&mut s, "openrouter", &doc);
+        // Segment match across vendor prefixes; smallest id (acme/ <
+        // zzz/) wins the tie deterministically.
+        let p = super::resolve(&s, "brand-new-model", 0).unwrap();
+        assert_eq!((p.input, p.output), (2.0, 10.0));
+        let p = super::resolve(&s, "other/brand-new-model", 0).unwrap();
+        assert_eq!((p.input, p.output), (2.0, 10.0));
+        // A model with a baked arm (Carbon) keeps the baked card.
+        let mut s2 = super::Store::default();
+        super::ingest(&mut s2, "openrouter", &serde_json::json!({"data": [
+            {"id": "google/gemini-4-carbon", "pricing": {
+                "prompt": "0.000002", "completion": "0.00001"}},
+        ]}));
+        assert_eq!(super::resolve(&s2, "gemini-4-carbon", 0).unwrap().input, 4.0);
+        // Dot/dash: `foo-1-5` finds acme/foo-1.5 via the dash index.
+        let p = super::resolve(&s, "foo-1-5", 0).unwrap();
+        assert_eq!((p.input, p.output), (8.0, 40.0));
+        // But a hand-verified baked card outranks OpenRouter — flat
+        // catalog cards lack the 1h tier the baked fable card carries.
+        let p = super::resolve(&s, "claude-fable-5-2", 0).unwrap();
+        assert_eq!(p.cache_write_1h, Some(16.0));
+    }
+
+    #[test]
+    fn openrouter_loses_to_litellm_and_modelsdev() {
+        let mut s = super::Store::default();
+        s.litellm.insert("claude-fable-5-2".into(), super::Price::flat(9.0, 45.0, 0.3, 11.0));
+        s.modelsdev.insert("gemini-4-carbon".into(), super::Price::flat(5.0, 25.0, 0.5, 6.0));
+        let doc = serde_json::json!({"data": [
+            {"id": "acme/foo-1.5", "pricing": {
+                "prompt": "0.000008", "completion": "0.00004"}},
+            {"id": "google/gemini-4-carbon", "pricing": {
+                "prompt": "0.000002", "completion": "0.00001"}},
+        ]});
+        super::ingest(&mut s, "openrouter", &doc);
+        assert_eq!(super::resolve(&s, "claude-fable-5-2", 0).unwrap().input, 9.0);
+        assert_eq!(super::resolve(&s, "gemini-4-carbon", 0).unwrap().input, 5.0);
+    }
+
+    // ---------- supplement optional fields ----------
+
+    #[test]
+    fn supplement_optional_tiers_fill_the_card() {
+        let mut s = super::Store::default();
+        let doc = serde_json::json!({"pricing": {
+            "x/model": {"input_per_million": 1, "output_per_million": 2,
+                "cache_read_per_million": 0.1, "cache_write_per_million": 1.5,
+                "cache_write_1h_per_million": 3,
+                "input_above_200k_per_million": 2,
+                "output_above_200k_per_million": 4,
+                "cache_read_above_200k_per_million": 0.2,
+                "cache_write_above_200k_per_million": 3},
+            "x/bad": {"input_per_million": 1, "output_per_million": 2,
+                "input_above_200k_per_million": 99999},
+        }});
+        super::apply_supplement(&mut s, &doc);
+        let p = &s.supplement["x/model"];
+        assert_eq!(p.cache_write_1h, Some(3.0));
+        assert_eq!(p.input_200k, Some(2.0));
+        assert_eq!(p.output_200k, Some(4.0));
+        assert_eq!(p.cache_read_200k, Some(0.2));
+        assert_eq!(p.cache_write_200k, Some(3.0));
+        assert!(!s.supplement.contains_key("x/bad"));
+    }
+
+    // ---------- dated_pricing feed entries ----------
+
+    fn dated_doc() -> serde_json::Value {
+        serde_json::json!({"dated_pricing": [
+            {"model": "gemini-4-carbon", "from": "2026-12-01T08:00:00Z",
+                "until": null, "input_per_million": 4, "output_per_million": 20,
+                "cache_read_per_million": 0.2, "cache_write_per_million": 4,
+                "exclude_prefixes": ["aihubmix/"]},
+            {"model": "promo-model", "from": "2026-11-01T00:00:00Z",
+                "until": "2026-12-01T00:00:00Z",
+                "input_per_million": 1, "output_per_million": 5},
+        ]})
+    }
+
+    #[test]
+    fn dated_pricing_window_prefix_and_suffix_rules() {
+        let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
+        let mut s = super::Store::default();
+        super::apply_supplement(&mut s, &dated_doc());
+        // Before/inside/after the window (until is exclusive).
+        assert!(super::feed_dated_card(&s, "gemini-4-carbon", ms("2026-11-30T12:00:00Z")).is_none());
+        let p = super::feed_dated_card(&s, "gemini-4-carbon", ms("2026-12-01T08:00:00Z")).unwrap();
+        assert_eq!((p.input, p.output, p.cache_read), (4.0, 20.0, 0.2));
+        assert_eq!(
+            super::feed_dated_card(&s, "promo-model", ms("2026-11-15T00:00:00Z")).unwrap().input,
+            1.0
+        );
+        assert!(super::feed_dated_card(&s, "promo-model", ms("2026-12-01T00:00:00Z")).is_none());
+        // Open-ended entry stays live.
+        assert!(super::feed_dated_card(&s, "gemini-4-carbon", ms("2030-01-01T00:00:00Z")).is_some());
+        // exclude_prefixes keeps the gateway spelling off the card.
+        assert!(super::feed_dated_card(&s, "aihubmix/gemini-4-carbon", ms("2027-01-01T00:00:00Z")).is_none());
+        // Effort tails peel to the entry's model…
+        assert!(super::feed_dated_card(&s, "promo-model-xhigh-high", ms("2026-11-15T00:00:00Z")).is_some());
+        // …but a different stem must NOT match.
+        assert!(super::feed_dated_card(&s, "gemini-4-carbon-cyber-permissive", ms("2027-01-01T00:00:00Z")).is_none());
+        // -fast scales by fast_tier_mult (2x default).
+        let p = super::feed_dated_card(&s, "promo-model-fast", ms("2026-11-15T00:00:00Z")).unwrap();
+        assert_eq!((p.input, p.output), (2.0, 10.0));
+    }
+
+    #[test]
+    fn dated_pricing_invalid_entries_drop() {
+        let mut s = super::Store::default();
+        let doc = serde_json::json!({"dated_pricing": [
+            {"model": "bad date", "input_per_million": 1, "output_per_million": 2},
+            {"model": "ok", "from": "2026-12-01T00:00:00Z", "until": "2026-11-01T00:00:00Z",
+                "input_per_million": 1, "output_per_million": 2},
+            {"model": "ok", "input_per_million": 1},
+            {"model": "ok", "input_per_million": 99999, "output_per_million": 2},
+            {"model": "vendor/has-slash", "input_per_million": 1, "output_per_million": 2},
+            {"model": "fine", "input_per_million": 1, "output_per_million": 2},
+        ]});
+        super::apply_supplement(&mut s, &doc);
+        assert_eq!(s.dated_pricing.len(), 1);
+        assert_eq!(s.dated_pricing[0].model, "fine");
+    }
+
+    #[test]
+    fn dated_feed_fingerprint_tracks_applicable_entries() {
+        let mut s = super::Store::default();
+        assert_eq!(super::dated_feed_fingerprint_in(&s, "gemini-4-carbon"), "");
+        super::apply_supplement(&mut s, &dated_doc());
+        let fp = super::dated_feed_fingerprint_in(&s, "gemini-4-carbon-high");
+        assert!(!fp.is_empty());
+        // Excluded route and unrelated models see no entry.
+        assert_eq!(super::dated_feed_fingerprint_in(&s, "aihubmix/gemini-4-carbon"), "");
+        assert_eq!(super::dated_feed_fingerprint_in(&s, "gemini-4-argon"), "");
+        // A fast tier folds its multiplier in.
+        assert!(super::dated_feed_fingerprint_in(&s, "promo-model-fast").contains("fast=2"));
+        // Editing the window or the rate changes the fingerprint.
+        let mut doc = dated_doc();
+        doc["dated_pricing"][0]["input_per_million"] = serde_json::json!(5);
+        super::apply_supplement(&mut s, &doc);
+        assert_ne!(super::dated_feed_fingerprint_in(&s, "gemini-4-carbon"), fp);
+        let mut doc = dated_doc();
+        doc["dated_pricing"][0]["from"] = serde_json::json!("2026-12-02T08:00:00Z");
+        super::apply_supplement(&mut s, &doc);
+        assert_ne!(super::dated_feed_fingerprint_in(&s, "gemini-4-carbon"), fp);
+    }
+
+    #[test]
+    fn dated_pricing_overrides_the_builtin_dated_card() {
+        let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
+        let mut s = super::Store::default();
+        let doc = serde_json::json!({"dated_pricing": [
+            {"model": "gemini-4-argon", "input_per_million": 3, "output_per_million": 15},
+        ]});
+        super::apply_supplement(&mut s, &doc);
+        // Feed entry (open window) outranks the baked Argon intro card.
+        let p = super::feed_dated_card(&s, "gemini-4-argon", ms("2026-10-14T12:00:00Z")).unwrap();
+        assert_eq!((p.input, p.output), (3.0, 15.0));
+    }
+
+    #[test]
+    fn shipped_supplement_feed_parses_clean() {
+        // The checked-in feed must ingest with zero dropped entries —
+        // every pricing key, multiplier, alias rule and dated entry
+        // survives validation.
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../pricing/supplement.json")).unwrap();
+        let mut s = super::Store::default();
+        super::apply_supplement(&mut s, &doc);
+        assert_eq!(s.supplement.len(), doc["pricing"].as_object().unwrap().len());
+        assert_eq!(
+            s.fast_multipliers.len(),
+            doc["fast_multipliers"].as_object().unwrap().len()
+        );
+        assert_eq!(
+            s.alias_rules.len(),
+            doc["alias_rules"].as_array().unwrap().len()
+        );
+        assert!(s.dated_pricing.is_empty());
+    }
+
+    // ---------- Gemini 4 Carbon dated card ----------
+
+    #[test]
+    fn gemini4_carbon_intro_and_list_cards() {
+        let ms = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
+        // AIHubMix lists Carbon at Google's rate, so its spelling follows
+        // the same dated card.
+        for m in [
+            "gemini-4-carbon",
+            "google/gemini-4-carbon",
+            "gemini-4-carbon-high",
+            "aihubmix/gemini-4-carbon",
+        ] {
+            let p = super::gemini4_intro_card(m, ms("2026-10-14T12:00:00Z"))
+                .unwrap_or_else(|| panic!("{m}"));
+            assert_eq!((p.input, p.output, p.cache_read), (2.0, 10.0, 0.1), "{m}");
+            let p = super::gemini4_list_card(m, ms("2027-01-01T00:00:00Z"))
+                .unwrap_or_else(|| panic!("{m}"));
+            assert_eq!((p.input, p.output, p.cache_read), (4.0, 20.0, 0.2), "{m}");
+        }
+        // AIHubMix Argon stays on the gateway's own flat card.
+        assert!(super::gemini4_intro_card("aihubmix/gemini-4-argon", ms("2026-10-14T12:00:00Z")).is_none());
+        assert!(super::gemini4_list_card("aihubmix/gemini-4-argon", ms("2027-01-01T00:00:00Z")).is_none());
+        // lookup() answers for Carbon even before any catalog lists it —
+        // the base card, which dated_card() overlays before the cutoff.
+        let store = super::Store::default();
+        for m in ["gemini-4-carbon", "google/gemini-4-carbon", "aihubmix/gemini-4-carbon"] {
+            let p = super::resolve(&store, m, 0).unwrap_or_else(|| panic!("{m}"));
+            assert_eq!((p.input, p.output, p.cache_read), (4.0, 20.0, 0.2), "{m}");
+        }
+        // cyber-permissive was never on the promo: no intro, list after.
+        assert!(super::gemini4_intro_card("gemini-4-carbon-cyber-permissive", ms("2026-10-14T12:00:00Z")).is_none());
+        assert!(super::gemini4_intro_card("gemini-4-argon-cyber-permissive", ms("2026-10-14T12:00:00Z")).is_none());
+        assert!(super::gemini4_list_card("gemini-4-carbon-cyber-permissive", ms("2027-01-01T00:00:00Z")).is_some());
+    }
+
+    #[test]
+    fn compact_openrouter_normalizes_and_stabilizes() {
+        let doc = serde_json::json!({"data": [
+            {"id": "zzz/b-1", "pricing": {"prompt": "0.000002", "completion": "0.00001"},
+                "description": "churns daily", "context_length": 1000000},
+            {"id": "a/a-1", "pricing": {"prompt": 0.000001, "completion": 0.000002},
+                "description": "other", "per_request_limits": {}},
+            {"id": "x/a:free", "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}},
+        ]});
+        let compacted: serde_json::Value =
+            serde_json::from_str(&super::compact_openrouter(&doc)).unwrap();
+        // Same three maps the raw doc parses to — compaction loses
+        // nothing parse_openrouter consumes.
+        assert_eq!(
+            super::parse_openrouter(&compacted),
+            super::parse_openrouter(&doc)
+        );
+        let rows = compacted["data"].as_array().unwrap();
+        // Sorted by id, only the four price fields, rejected ids gone.
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, ["a/a-1", "zzz/b-1"]);
+        assert_eq!(
+            rows[0]["pricing"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["completion", "input_cache_read", "input_cache_write", "prompt"]
+        );
+        assert!(rows[0].get("description").is_none());
+        // Non-price churn compacts to identical bytes.
+        let mut churned = doc.clone();
+        churned["data"][0]["description"] = serde_json::json!("brand new text");
+        churned["data"][0]["supported_parameters"] = serde_json::json!(["tools"]);
+        assert_eq!(super::compact_openrouter(&doc), super::compact_openrouter(&churned));
+        // A price move does change the bytes.
+        let mut moved = doc.clone();
+        moved["data"][0]["pricing"]["prompt"] = serde_json::json!("0.000003");
+        assert_ne!(super::compact_openrouter(&doc), super::compact_openrouter(&moved));
+    }
+
+    // ---------- AIHubMix catalog ----------
+
+    fn aihubmix_doc() -> serde_json::Value {
+        serde_json::json!({"success": true, "data": [
+            {"model_id": "new-llm-x", "types": "llm", "desc": "long text",
+                "pricing": {"input": 0.353, "output": 1.059, "cache_read": 0.0441, "cache_write": 0.4412}},
+            {"model_id": "Vendor/Mixed-Case-1T", "types": "llm,search",
+                "pricing": {"input": 2, "output": 10}},
+            {"model_id": "free-llm", "types": "llm", "pricing": {"input": 0, "output": 0}},
+            {"model_id": "auto", "types": "llm", "pricing": {"input": 2, "output": 2}},
+            {"model_id": "an-image-model", "types": "image_generation",
+                "pricing": {"input": 5, "output": 30}},
+            {"model_id": "no-output", "types": "llm", "pricing": {"input": 1}},
+            {"model_id": "implausible", "types": "llm", "pricing": {"input": 99999, "output": 1}},
+            {"model_id": "negative", "types": "llm", "pricing": {"input": -1, "output": 1}},
+        ]})
+    }
+
+    #[test]
+    fn parse_aihubmix_keeps_text_cards_only() {
+        let map = super::parse_aihubmix(&aihubmix_doc());
+        let p = &map["new-llm-x"];
+        assert_eq!(
+            (p.input, p.output, p.cache_read, p.cache_write),
+            (0.353, 1.059, 0.0441, 0.4412)
+        );
+        // Unpublished cache rates bill at input; ids key lowercase, and
+        // by last segment too.
+        let m = &map["vendor/mixed-case-1t"];
+        assert_eq!((m.input, m.output, m.cache_read, m.cache_write), (2.0, 10.0, 2.0, 2.0));
+        assert_eq!(map["mixed-case-1t"].input, 2.0);
+        assert!(map.contains_key("free-llm"));
+        for skipped in ["auto", "an-image-model", "no-output", "implausible", "negative"] {
+            assert!(!map.contains_key(skipped), "{skipped}");
+        }
+    }
+
+    #[test]
+    fn compact_aihubmix_round_trips_and_stabilizes() {
+        let doc = aihubmix_doc();
+        let compacted: serde_json::Value =
+            serde_json::from_str(&super::compact_aihubmix(&doc)).unwrap();
+        assert_eq!(super::parse_aihubmix(&compacted), super::parse_aihubmix(&doc));
+        let rows = compacted["data"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["Vendor/Mixed-Case-1T", "free-llm", "new-llm-x"]);
+        assert!(rows[0].get("desc").is_none() && rows[0].get("types").is_none());
+        // Non-price churn compacts to identical bytes; a price move doesn't.
+        let mut churned = doc.clone();
+        churned["data"][0]["desc"] = serde_json::json!("rewritten");
+        assert_eq!(super::compact_aihubmix(&doc), super::compact_aihubmix(&churned));
+        let mut moved = doc.clone();
+        moved["data"][0]["pricing"]["input"] = serde_json::json!(0.4);
+        assert_ne!(super::compact_aihubmix(&doc), super::compact_aihubmix(&moved));
+    }
+
+    #[test]
+    fn aihubmix_catalog_prices_only_gateway_slugs_as_a_last_resort() {
+        let mut s = super::Store::default();
+        super::ingest(&mut s, "aihubmix", &aihubmix_doc());
+        // Only `aihubmix/…` slugs see the catalog — a bare name stays
+        // unpriced, so another route never takes the gateway's rate.
+        assert!(super::resolve(&s, "new-llm-x", 0).is_none());
+        let p = super::resolve(&s, "aihubmix/new-llm-x", 0).unwrap();
+        assert_eq!((p.input, p.output), (0.353, 1.059));
+        assert_eq!(super::resolve(&s, "AIHubMix/New-LLM-X", 0).unwrap().input, 0.353);
+        // Full id and last-segment spellings, and effort tails peel.
+        assert_eq!(super::resolve(&s, "aihubmix/vendor/mixed-case-1t", 0).unwrap().input, 2.0);
+        assert_eq!(super::resolve(&s, "aihubmix/mixed-case-1t", 0).unwrap().input, 2.0);
+        assert_eq!(super::resolve(&s, "aihubmix/new-llm-x-high", 0).unwrap().input, 0.353);
+        // A model free on the gateway prices at $0 rather than unpriced.
+        let free = super::resolve(&s, "aihubmix/free-llm", 0).unwrap();
+        assert_eq!((free.input, free.output), (0.0, 0.0));
+        assert!(super::resolve(&s, "aihubmix/an-image-model", 0).is_none());
+        // Baked AIHubMix arms and the public catalogs still win.
+        let mut s = super::Store::default();
+        super::ingest(&mut s, "aihubmix", &serde_json::json!({"data": [
+            {"model_id": "hy4", "types": "llm", "pricing": {"input": 9, "output": 9}},
+            {"model_id": "new-llm-x", "types": "llm", "pricing": {"input": 9, "output": 9}},
+        ]}));
+        assert_eq!(super::resolve(&s, "aihubmix/hy4", 0).unwrap().input, 0.8823);
+        s.litellm.insert("aihubmix/new-llm-x".into(), super::Price::flat(1.0, 2.0, 0.1, 1.0));
+        assert_eq!(super::resolve(&s, "aihubmix/new-llm-x", 0).unwrap().input, 1.0);
+    }
+
+    #[test]
+    fn aihubmix_catalog_slug_spellings() {
+        assert_eq!(super::aihubmix_catalog_slug("New-LLM-X"), "aihubmix/new-llm-x");
+        // The vendor stays, so the catalog's exact id is tried first.
+        assert_eq!(super::aihubmix_catalog_slug("vendor/New-LLM-X"), "aihubmix/vendor/new-llm-x");
+        assert_eq!(super::aihubmix_catalog_slug("AIHubMix/vendor/x"), "aihubmix/vendor/x");
+    }
+
+    #[test]
+    fn aihubmix_catalog_exact_id_beats_a_shared_segment_and_openrouter_wins() {
+        // Two vendors share a model name: each id gets its own card, and
+        // only an unlisted vendor falls back to the segment alias.
+        let mut s = super::Store::default();
+        super::ingest(&mut s, "aihubmix", &serde_json::json!({"data": [
+            {"model_id": "alpha/novel", "types": "llm", "pricing": {"input": 1, "output": 1}},
+            {"model_id": "beta/novel", "types": "llm", "pricing": {"input": 3, "output": 3}},
+        ]}));
+        let price = |m: &str| super::resolve(&s, &super::aihubmix_catalog_slug(m), 0).unwrap().input;
+        assert_eq!(price("alpha/novel"), 1.0);
+        assert_eq!(price("beta/novel"), 3.0);
+        assert_eq!(price("gamma/novel"), 1.0);
+        assert_eq!(price("novel"), 1.0);
+        // A slug OpenRouter already priced keeps that price…
+        super::ingest(&mut s, "openrouter", &serde_json::json!({"data": [
+            {"id": "vendor/novel", "pricing": {"prompt": "0.000007", "completion": "0.00003"}},
+        ]}));
+        assert_eq!(super::resolve(&s, "aihubmix/novel", 0).unwrap().input, 7.0);
+        assert_eq!(super::resolve(&s, "aihubmix/gamma/novel", 0).unwrap().input, 7.0);
+        // …but OpenRouter's vendor-agnostic `novel` must not shadow a
+        // vendor-qualified id the gateway lists exactly.
+        assert_eq!(super::resolve(&s, "aihubmix/alpha/novel", 0).unwrap().input, 1.0);
+        assert_eq!(super::resolve(&s, "aihubmix/beta/novel", 0).unwrap().input, 3.0);
+        // An exact OpenRouter id still comes first.
+        super::ingest(&mut s, "openrouter", &serde_json::json!({"data": [
+            {"id": "aihubmix/beta/novel", "pricing": {"prompt": "0.000005", "completion": "0.00002"}},
+        ]}));
+        assert_eq!(super::resolve(&s, "aihubmix/beta/novel", 0).unwrap().input, 5.0);
+    }
+
+    #[test]
+    fn shipped_alias_rule_gemini3_pro_matches_all_forms() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../pricing/supplement.json")).unwrap();
+        let rule = doc["alias_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["canonical"].as_str() == Some("gemini-3-pro-preview"))
+            .unwrap();
+        let re = regex::Regex::new(rule["pattern"].as_str().unwrap()).unwrap();
+        for m in [
+            "gemini-3-pro-preview",
+            "gemini-3-pro-preview-high",
+            "gemini-3-pro-preview-preview",
+            "gemini-3-pro-preview-high-preview",
+            "gemini-3-pro-high",
+            "gemini-3-pro-low-preview",
+        ] {
+            assert!(re.is_match(m), "{m}");
+        }
+        for m in ["gemini-3-pro", "gemini-3-pro-ultra", "gemini-3-pro-preview-ultra"] {
+            assert!(!re.is_match(m), "{m}");
+        }
+    }
+
+    // ---------- per-source refresh ----------
+
+    #[test]
+    fn refresh_intervals_by_source() {
+        assert_eq!(super::refresh_ms("supplement", false), 6 * 3600 * 1000);
+        assert_eq!(super::refresh_ms("litellm", false), 24 * 3600 * 1000);
+        assert_eq!(super::refresh_ms("openrouter", false), 24 * 3600 * 1000);
+        assert_eq!(super::refresh_ms("supplement", true), 3_600_000);
+        assert_eq!(super::refresh_ms("openrouter", true), 3_600_000);
+    }
+
 }

@@ -152,9 +152,6 @@ fn config_with_defaults(mut cfg: Value) -> Value {
     obj.entry("configRev").or_insert(json!(0));
     obj.entry("appearanceBeforeSeason").or_insert(json!(""));
     obj.entry("locale").or_insert(json!("auto"));
-    // StepFun's plan tier pick — null = "Not set" (Credits row stays an
-    // estimate-only text row instead of a bar against a monthly pool).
-    obj.entry("stepfunPlanCredits").or_insert(Value::Null);
     obj.entry("widgetMode").or_insert(json!(false));
     obj.entry("widgetCollapsed").or_insert(json!(false));
     obj.entry("widgetLocked").or_insert(json!(false));
@@ -216,7 +213,6 @@ const CONFIG_KEYS: &[&str] = &[
     "starPromptLastMs",
     "reduceAnimations",
     "locale",
-    "stepfunPlanCredits",
     "widgetMode",
     "widgetCollapsed",
     "widgetLocked",
@@ -1078,6 +1074,11 @@ struct CachedSnap {
 fn last_ok() -> &'static Mutex<HashMap<String, CachedSnap>> {
     static LAST_OK: OnceLock<Mutex<HashMap<String, CachedSnap>>> = OnceLock::new();
     LAST_OK.get_or_init(|| {
+        // Tests never read the user's real cache: cards cached on the
+        // machine running them would leak into key-change assertions.
+        if cfg!(test) {
+            return Mutex::new(HashMap::new());
+        }
         let cache_file = providers::config_dir().join("last_snapshots.json");
         let loaded = std::fs::read_to_string(&cache_file)
             .ok()
@@ -4624,16 +4625,35 @@ mod tests {
 
     struct SnapCacheGuard(String);
 
+    /// Card ids a running test currently owns. fail_state, last_ok and the
+    /// key-card generation counters are process-global, so two parallel
+    /// tests on the same id (several MiniMax key tests) would bump each
+    /// other's counters; the guard makes same-id tests take turns.
+    fn guarded_ids() -> &'static (std::sync::Mutex<std::collections::HashSet<String>>, std::sync::Condvar) {
+        static IDS: std::sync::OnceLock<(std::sync::Mutex<std::collections::HashSet<String>>, std::sync::Condvar)> =
+            std::sync::OnceLock::new();
+        IDS.get_or_init(Default::default)
+    }
+
     impl SnapCacheGuard {
         fn new(id: &str) -> Self {
+            let (ids, freed) = guarded_ids();
+            let mut held = ids.lock().unwrap_or_else(|e| e.into_inner());
+            while held.contains(id) {
+                held = freed.wait(held).unwrap_or_else(|e| e.into_inner());
+            }
+            held.insert(id.to_string());
             Self(id.to_string())
         }
     }
 
     impl Drop for SnapCacheGuard {
         fn drop(&mut self) {
-            fail_state().lock().unwrap().remove(&self.0);
-            last_ok().lock().unwrap().remove(&self.0);
+            fail_state().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            last_ok().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            let (ids, freed) = guarded_ids();
+            ids.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            freed.notify_all();
         }
     }
 

@@ -215,6 +215,10 @@ enum PriceProbe {
     Lookup { key: String, price: Option<pricing::Price> },
     /// `pricing::fast_multiplier(key)` returned `mult`.
     FastMult { key: String, mult: f64 },
+    /// `pricing::dated_feed_fingerprint(key)` returned `fingerprint` —
+    /// dated feed cards apply after lookup, so lookup probes alone
+    /// can't see a `dated_pricing` edit.
+    Dated { key: String, fingerprint: String },
     /// The file asked more unique questions than `MAX_PROBES_PER_FILE`,
     /// or a model string longer than `MAX_PROBE_KEY`. A truncated list
     /// cannot vouch for prices we didn't record.
@@ -226,6 +230,9 @@ impl PriceProbe {
         match self {
             PriceProbe::Lookup { key, price } => pricing::lookup(key) == *price,
             PriceProbe::FastMult { key, mult } => pricing::fast_multiplier(key) == *mult,
+            PriceProbe::Dated { key, fingerprint } => {
+                pricing::dated_feed_fingerprint(key) == *fingerprint
+            }
             PriceProbe::Overflow => false,
         }
     }
@@ -277,11 +284,32 @@ fn probe_lookup(model: &str) -> Option<pricing::Price> {
     price
 }
 
+/// Last resort for a row AIHubMix billed: the gateway's own published
+/// card for the model, when nothing else can price it. Returns the
+/// `aihubmix/<id>` slug it priced under. Recorded like any lookup, so the
+/// row re-prices once the catalog arrives or another source learns it.
+fn probe_aihubmix_catalog(model: &str) -> Option<(String, pricing::Price)> {
+    let slug = pricing::aihubmix_catalog_slug(model);
+    probe_lookup(&slug).map(|p| (slug, p))
+}
+
 /// `pricing::fast_multiplier`, recorded — see `probe_lookup`.
 fn probe_fast_multiplier(model: &str) -> f64 {
     let mult = pricing::fast_multiplier(model);
     record_model_probe(model, |key| PriceProbe::FastMult { key, mult });
     mult
+}
+
+/// `pricing::dated_card`, recorded — see `probe_lookup`. The probe holds
+/// the feed's dated fingerprint for the model, so editing a
+/// `dated_pricing` window re-prices the files it touched.
+fn probe_dated_card(model: &str, ts_ms: i64) -> Option<pricing::Price> {
+    let card = pricing::dated_card(model, ts_ms);
+    record_model_probe(model, |key| PriceProbe::Dated {
+        fingerprint: pricing::dated_feed_fingerprint(&key),
+        key,
+    });
+    card
 }
 
 fn record_model_probe(model: &str, make: impl FnOnce(String) -> PriceProbe) {
@@ -338,12 +366,9 @@ struct PersistEntry {
     mtime_nanos: u32,
     size: u64,
     days: Vec<(i32, String, f64, f64)>,
-    /// Hourly buckets — (hour index, model key, cost, tokens). `None` =
-    /// written by a version that predates hours; that distinction drives
-    /// the backfill rule in load_persisted_cache (recent files re-parse
-    /// once, old files just stay empty). New writes always emit Some.
+    /// Hourly buckets — (hour index, model key, cost, tokens).
     #[serde(default)]
-    hours: Option<Vec<(i64, String, f64, f64)>>,
+    hours: Vec<(i64, String, f64, f64)>,
     unpriced: Vec<(String, u64)>,
     /// Pricing questions this file's parse asked (see `PriceProbe`).
     /// Older caches without the field deserialize as empty — safe, because
@@ -405,19 +430,12 @@ fn load_persisted_cache() {
         for e in doc.entries {
             let mtime = SystemTime::UNIX_EPOCH
                 + std::time::Duration::new(e.mtime_secs, e.mtime_nanos);
-            if needs_hours_backfill(e.hours.is_none(), mtime) {
-                // Cached before hourly buckets existed but still inside
-                // the window: re-parse once so window_totals sees it.
-                continue;
-            }
             let mut data = FileData::default();
             for (day, model, cost, tokens) in e.days {
                 data.days.insert((day, model), (cost, tokens));
             }
-            if let Some(hours) = e.hours {
-                for (hour, model, cost, tokens) in hours {
-                    data.hours.insert((hour, model), (cost, tokens));
-                }
+            for (hour, model, cost, tokens) in e.hours {
+                data.hours.insert((hour, model), (cost, tokens));
             }
             data.unpriced = e.unpriced.into_iter().collect();
             if !stamp_matches && !probes_still_vouch(&e.probes, &data) {
@@ -441,15 +459,6 @@ fn load_persisted_cache() {
             );
         }
     });
-}
-
-/// Backfill rule for caches written before hourly buckets: an entry with
-/// no `hours` whose file was modified inside the window is re-parsed once
-/// (the next save stores its hours). An older file can't hold in-window
-/// events — logs are append-only — so it keeps empty hours rather than
-/// re-reading gigabytes at launch.
-fn needs_hours_backfill(hours_absent: bool, mtime: SystemTime) -> bool {
-    hours_absent && mtime >= SystemTime::now() - Duration::from_secs(8 * 86_400)
 }
 
 /// Writes the cache back to disk (atomically, via temp + rename) when this
@@ -488,19 +497,15 @@ fn save_persisted_cache() {
                     .iter()
                     .map(|((day, model), (cost, tokens))| (*day, model.clone(), *cost, *tokens))
                     .collect(),
-                // Drop buckets the window has already rolled past; Some
-                // even when empty so the load side never re-parses an
-                // entry it already trusts.
-                hours: Some(
-                    e.data
-                        .hours
-                        .iter()
-                        .filter(|((hour, _), _)| *hour >= cutoff_hour)
-                        .map(|((hour, model), (cost, tokens))| {
-                            (*hour, model.clone(), *cost, *tokens)
-                        })
-                        .collect(),
-                ),
+                // Drop buckets the window has already rolled past.
+                hours: e.data
+                    .hours
+                    .iter()
+                    .filter(|((hour, _), _)| *hour >= cutoff_hour)
+                    .map(|((hour, model), (cost, tokens))| {
+                        (*hour, model.clone(), *cost, *tokens)
+                    })
+                    .collect(),
                 unpriced: e.data.unpriced.iter().map(|(m, c)| (m.clone(), *c)).collect(),
                 probes: e.probes.clone(),
                 prefix_head: e.prefix_head.clone(),
@@ -1394,34 +1399,6 @@ fn file_days_inner(
     data
 }
 
-#[allow(dead_code)]
-fn file_days_full(
-    path: &Path,
-    parse: &mut dyn FnMut(&str, &mut FileData),
-    mtime: SystemTime,
-    _size: u64,
-    gen: u64,
-) -> FileData {
-    let mut data = FileData::default();
-    PROBES.with(|p| *p.borrow_mut() = Some(Vec::new()));
-    let Ok(file) = fs::File::open(path) else {
-        PROBES.with(|p| {
-            p.borrow_mut().take();
-        });
-        note_scan_gap();
-        return FileData::default();
-    };
-    let mut reader = BufReader::new(file);
-    let (read_ok, last_complete) = parse_jsonl_reader(&mut reader, parse, &mut data, 0, None);
-    let probes = PROBES.with(|p| p.borrow_mut().take()).unwrap_or_default();
-    if !read_ok {
-        note_scan_gap();
-        return data;
-    }
-    remember_file(path, mtime, last_complete, gen, probes, data.clone());
-    data
-}
-
 /// If `from` is mid-line, walk back at most 64 KB to the previous
 /// newline. Already-aligned offsets cost one byte. A cache that ended
 /// on a complete no-newline JSON value stays put when growth starts
@@ -1716,7 +1693,7 @@ fn cost_for(
     long_context_threshold: f64,
     ts: DateTime<Utc>,
 ) -> f64 {
-    let legacy = pricing::dated_card(model, ts.timestamp_millis());
+    let legacy = probe_dated_card(model, ts.timestamp_millis());
     let p = legacy.as_ref().unwrap_or(p);
     pricing::request_cost_at(p, u, long_context_threshold)
         * pricing::peak_multiplier(model, ts.timestamp_millis())
@@ -1727,8 +1704,9 @@ fn cost_for(
 /// supplement's multiplier.
 fn claude_cost(model: &str, t: &ClaudeTokens, ts: DateTime<Utc>) -> Option<f64> {
     // Claude Code speaks the Anthropic Messages API — Gemini slugs in
-    // these logs crossed a gateway (AIHubMix, like the Qwen rows), and
-    // `deepseek-flash` is AIHubMix's own alias, so price them on the
+    // these logs crossed a gateway (AIHubMix, like the Qwen rows),
+    // `deepseek-flash` is AIHubMix's own alias, and bare `hy4` is
+    // Tencent's model on the same endpoint, so price them on the
     // gateway card (a V4.1 Flash spelling via DeepSeek's own endpoint
     // reads ~3% high). split_aihubmix_routed moves the rows when an
     // AihubMix key exists.
@@ -1736,6 +1714,17 @@ fn claude_cost(model: &str, t: &ClaudeTokens, ts: DateTime<Utc>) -> Option<f64> 
     let price = probe_lookup(&price_key).or_else(|| {
         claude_price(model).map(|(i, o, cr, cw)| pricing::Price::flat(i, o, cr, cw))
     })?;
+    Some(claude_priced(model, &price_key, &price, t, ts))
+}
+
+/// Dollars for one Claude entry on an already-resolved card.
+fn claude_priced(
+    model: &str,
+    price_key: &str,
+    price: &pricing::Price,
+    t: &ClaudeTokens,
+    ts: DateTime<Utc>,
+) -> f64 {
     let u = pricing::Usage {
         input: t.input,
         output: t.output,
@@ -1744,7 +1733,24 @@ fn claude_cost(model: &str, t: &ClaudeTokens, ts: DateTime<Utc>) -> Option<f64> 
         cache_write_1h: t.w1h,
     };
     let mult = if t.fast { probe_fast_multiplier(model) } else { 1.0 };
-    Some(cost_for(&price_key, &price, &u, 200_000.0, ts) * mult)
+    cost_for(price_key, price, &u, 200_000.0, ts) * mult
+}
+
+/// A Claude Code row no source can price, whose model AIHubMix lists:
+/// the gateway's own card, named `aihubmix/<id>` so the breakdown shows
+/// where the price came from and split_aihubmix_routed can move it to
+/// the AihubMix card once a key exists. Claude Code logs don't record
+/// the endpoint, so this only covers ids Anthropic's own API can't
+/// serve: anything naming Claude may be a native session and stays
+/// unpriced until an authoritative price arrives.
+fn claude_aihubmix_cost(model: &str, t: &ClaudeTokens, ts: DateTime<Utc>) -> Option<(String, f64)> {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude") || lower.contains("anthropic") {
+        return None;
+    }
+    let (slug, price) = probe_aihubmix_catalog(model)?;
+    let cost = claude_priced(model, &slug, &price, t, ts);
+    Some((slug, cost))
 }
 
 /// Per-file dedup state for the Claude scanner. Persisted so a tail
@@ -1812,18 +1818,38 @@ fn claude_line(st: &mut ClaudeFileState, line: &str, data: &mut FileData) {
             }
         }
         None if synthetic => {}
-        None => match claude_cost(&model, &t, ts) {
-            Some(c) => {
-                if t.total() > 0.0 || c > 0.0 {
-                    add_event(data, ts, &model, c, t.total());
+        None => {
+            // Gateways can answer under a different name than the one
+            // requested: AIHubMix serves `coding-qwen4-max-preview` and
+            // logs `qwen4-max-preview`, which has no card. When the logged
+            // name can't be priced, the requested SKU (what was billed)
+            // prices the row and names it.
+            let requested = v
+                .get("requestedModel")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty() && *r != model);
+            // Still nothing: if AIHubMix lists the model, its own card
+            // prices the row (logged name first, then the requested one).
+            let priced = claude_cost(&model, &t, ts)
+                .map(|c| (model.clone(), c))
+                .or_else(|| {
+                    requested.and_then(|r| claude_cost(r, &t, ts).map(|c| (r.to_string(), c)))
+                })
+                .or_else(|| claude_aihubmix_cost(&model, &t, ts))
+                .or_else(|| requested.and_then(|r| claude_aihubmix_cost(r, &t, ts)));
+            match priced {
+                Some((name, c)) => {
+                    if t.total() > 0.0 || c > 0.0 {
+                        add_event(data, ts, &name, c, t.total());
+                    }
+                }
+                None => {
+                    if t.total() > 0.0 {
+                        note_unpriced(data, ts, &model, t.total());
+                    }
                 }
             }
-            None => {
-                if t.total() > 0.0 {
-                    note_unpriced(data, ts, &model, t.total());
-                }
-            }
-        },
+        }
     }
 
     // Fable-era logs nest advisor work in `usage.iterations`. Only
@@ -1877,28 +1903,39 @@ fn is_stepfun_model(m: &str) -> bool {
     m.starts_with("step-") || m.starts_with("stepaudio-")
 }
 
-/// Claude Code rows that AIHubMix billed. Qwen slugs mean the session
-/// ran against AIHubMix's Anthropic-compatible endpoint — always routed
-/// (that endpoint is the only way qwen slugs reach these logs). DeepSeek
-/// and Gemini rows move only when AIHubMix is actually configured:
-/// without a key the AihubMix card doesn't exist, and DeepSeek has its
-/// own Anthropic endpoint, so those rows would be wrongly moved and stay
-/// on Claude. Matching is by the last segment (gateways prefix slugs),
-/// case-insensitive.
+/// Claude Code rows that AIHubMix billed. Qwen slugs (and AIHubMix's own
+/// `coding-qwen…` Token Plan SKUs) mean the session ran against
+/// AIHubMix's Anthropic-compatible endpoint — always routed (that
+/// endpoint is the only way qwen slugs reach these logs). DeepSeek,
+/// Gemini and Hy4 rows move only when AIHubMix is actually configured:
+/// without a key the AihubMix card doesn't exist, and DeepSeek and
+/// Tencent have their own endpoints, so those rows would be wrongly
+/// moved and stay on Claude. Matching is by the last segment (gateways
+/// prefix slugs), case-insensitive.
 fn split_aihubmix_routed(all: &mut FileData, aihubmix_configured: bool) -> FileData {
     split_models_by(all, |m| {
-        if m.to_ascii_lowercase().starts_with("qwen") {
-            return true;
-        }
-        if !aihubmix_configured {
-            return false;
-        }
         let seg = m
             .rsplit(['/', '\u{1}'])
             .next()
             .unwrap_or(m)
             .to_ascii_lowercase();
-        seg.starts_with("deepseek") || seg.starts_with("gemini")
+        let lower = m.to_ascii_lowercase();
+        // `aihubmix/<id>`: logged that way, or priced on AIHubMix's own
+        // catalog because nothing else knew the model.
+        let gateway_named = lower.starts_with("aihubmix/") || lower.starts_with("aihubmix\u{1}");
+        if lower.starts_with("qwen")
+            || seg.starts_with("coding-qwen")
+            || (gateway_named && seg.starts_with("qwen"))
+        {
+            return true;
+        }
+        if !aihubmix_configured {
+            return false;
+        }
+        gateway_named
+            || seg.starts_with("deepseek")
+            || seg.starts_with("gemini")
+            || pricing::aihubmix_hy4_route(m)
     })
 }
 
@@ -1979,7 +2016,7 @@ fn split_kimi_routed(all: &mut FileData) -> FileData {
 ///
 /// Claude Code can also run against MiniMax's or AIHubMix's
 /// Anthropic-compatible endpoints (ANTHROPIC_BASE_URL); those sessions
-/// log MiniMax and qwen/deepseek/gemini models into the same files.
+/// log MiniMax and qwen/deepseek/gemini/hy4 models into the same files.
 /// That usage is split out and returned separately — it belongs on the
 /// MiniMax and AihubMix cards, not Claude's.
 fn claude(extra: FileData) -> (ProviderSpend, FileData, FileData, FileData, FileData) {
@@ -2013,8 +2050,8 @@ fn claude(extra: FileData) -> (ProviderSpend, FileData, FileData, FileData, File
     let minimax = split_models(&mut all, "MiniMax");
     // Qwen-family models in Claude Code logs mean the session ran
     // against AihubMix's Anthropic-compatible endpoint — those dollars
-    // belong on the AihubMix card. DeepSeek/Gemini slugs join them once
-    // an AihubMix key exists (see split_aihubmix_routed).
+    // belong on the AihubMix card. DeepSeek/Gemini/Hy4 slugs join them
+    // once an AihubMix key exists (see split_aihubmix_routed).
     let aihubmix_via_claude =
         split_aihubmix_routed(&mut all, providers::aihubmix::configured());
     // Kimi slugs likewise mean Moonshot billed the session (Anthropic-
@@ -2160,8 +2197,17 @@ fn hermes() -> Vec<(&'static str, &'static str, FileData)> {
             &ev.billing_provider,
             &ev.billing_base_url,
         );
-        match pricing::lookup(&slug) {
-            Some(p) => {
+        // An AIHubMix-routed row no source knows prices on the gateway's
+        // own card.
+        let priced = pricing::lookup(&slug).map(|p| (slug.clone(), p)).or_else(|| {
+            if !providers::hermes::is_aihubmix_route(&ev.billing_provider, &ev.billing_base_url) {
+                return None;
+            }
+            let slug = pricing::aihubmix_catalog_slug(&ev.model);
+            pricing::lookup(&slug).map(|p| (slug, p))
+        });
+        match priced {
+            Some((slug, p)) => {
                 let u = pricing::Usage {
                     input: ev.input,
                     output: ev.output + ev.reasoning,
@@ -2198,7 +2244,7 @@ fn hermes_cost(
         .clamp(0, total_ms);
     if pricing::peak_windowed(slug) && total_ms > 0 && (peak_ms > 0 || legacy_ms > 0) {
         let new_base = pricing::request_cost(p, u, false);
-        let legacy_base = pricing::dated_card(slug, start_ms)
+        let legacy_base = probe_dated_card(slug, start_ms)
             .map(|lp| pricing::request_cost(&lp, u, false))
             .unwrap_or(new_base);
         let off_ms = total_ms - legacy_ms - peak_ms;
@@ -3173,8 +3219,13 @@ fn pi_line(seen: &mut HashSet<String>, line: &str, data: &mut FileData) {
     let scoped_slug = (card == "aihubmix").then(|| pricing::aihubmix_gateway_slug(model));
     let lookup_slug = scoped_slug.as_deref().unwrap_or(model);
     let cost_model = scoped_slug.as_deref().unwrap_or(&tagged);
-    match probe_lookup(lookup_slug) {
-        Some(p) => {
+    // An AIHubMix row no source knows prices on the gateway's own card.
+    let priced = probe_lookup(lookup_slug)
+        .map(|p| (cost_model.to_string(), p))
+        .or_else(|| (card == "aihubmix").then(|| probe_aihubmix_catalog(model)).flatten());
+    match priced {
+        Some((cost_model, p)) => {
+            let cost_model = cost_model.as_str();
             let u = pricing::Usage {
                 input,
                 output,
@@ -3375,6 +3426,43 @@ impl OpencodeRouted {
     }
 }
 
+/// OpenCode writes `cost: 0` when its own price table doesn't know the
+/// model — brand-new models (qwen4-max on Go) and, since early Nov 2026,
+/// most Go-plan rows — so the tokens show at $0. Price those through
+/// Pane's chain like every other card. Kept at OpenCode's $0: rows with no
+/// tokens, `-free` / `:free` SKUs, Zen (`opencode`) rows — Zen bills real
+/// money and records it, so a $0 there is a free model — and models no
+/// source prices (no ⚠: OpenCode said $0, which may well be right).
+fn opencode_zero_cost_price(
+    model: &str,
+    provider: &str,
+    split: &providers::opencode::TokenSplit,
+    ts: DateTime<Utc>,
+) -> Option<f64> {
+    if provider == "opencode"
+        || split.input + split.output + split.cache_read + split.cache_write <= 0.0
+    {
+        return None;
+    }
+    let bare = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    if bare.ends_with("-free") || bare.ends_with(":free") || bare.contains("-free-") {
+        return None;
+    }
+    let scoped = (provider == "aihubmix").then(|| pricing::aihubmix_gateway_slug(model));
+    let slug = scoped.as_deref().unwrap_or(model);
+    let (cost_model, p) = probe_lookup(slug)
+        .map(|p| (slug.to_string(), p))
+        .or_else(|| (provider == "aihubmix").then(|| probe_aihubmix_catalog(model)).flatten())?;
+    let u = pricing::Usage {
+        input: split.input,
+        output: split.output,
+        cache_read: split.cache_read,
+        cache_write_5m: split.cache_write,
+        cache_write_1h: 0.0,
+    };
+    Some(cost_for(&cost_model, &p, &u, 200_000.0, ts))
+}
+
 /// OpenCode stores real per-message costs in its database — no pricing
 /// table needed.
 /// OpenCode's local log covers every provider routed through it. Providers
@@ -3393,7 +3481,8 @@ impl OpencodeRouted {
 /// whole prompt, so their cache tokens are added back (OpenCode's count
 /// leaves the cache out). The Muse plugin logs every request at $0 — no
 /// rate card in its provider config — so those rows price at Meta's card
-/// like `muse_line`.
+/// like `muse_line`. Any other row OpenCode logged at `cost: 0` prices
+/// through Pane's chain (`opencode_zero_cost_price`, from upstream 0.5.5).
 fn fold_opencode_data(
     events: impl IntoIterator<Item = providers::opencode::CostEvent>,
 ) -> (FileData, OpencodeRouted) {
@@ -3401,7 +3490,6 @@ fn fold_opencode_data(
     let mut routed = OpencodeRouted::default();
     for (ts_ms, cost, tokens, model, provider, split) in events {
         let Some(ts) = DateTime::from_timestamp_millis(ts_ms as i64) else { continue };
-        let [input, output, cache_read, cache_write] = split;
         let (target, whole_prompt) = match provider.as_str() {
             "aihubmix" => (&mut routed.aihubmix, false),
             "commandcode" | "command-code" => (&mut routed.commandcode, true),
@@ -3409,15 +3497,15 @@ fn fold_opencode_data(
             _ if provider == "stepfun" || is_stepfun_model(&model) => (&mut routed.stepfun, false),
             _ => (&mut oc, false),
         };
-        let tokens = if whole_prompt { tokens + cache_read + cache_write } else { tokens };
+        let tokens = if whole_prompt { tokens + split.cache_read + split.cache_write } else { tokens };
         if matches!(provider.as_str(), "muse-code" | "muse") && cost <= 0.0 && tokens > 0.0 {
             match pricing::lookup(&format!("meta/{model}")).or_else(|| pricing::lookup(&model)) {
                 Some(p) => {
                     let u = pricing::Usage {
-                        input,
-                        output,
-                        cache_read,
-                        cache_write_5m: cache_write,
+                        input: split.input,
+                        output: split.output,
+                        cache_read: split.cache_read,
+                        cache_write_5m: split.cache_write,
                         cache_write_1h: 0.0,
                     };
                     add_event(target, ts, &model, cost_for(&model, &p, &u, 200_000.0, ts), tokens);
@@ -3426,6 +3514,11 @@ fn fold_opencode_data(
             }
             continue;
         }
+        let cost = if cost > 0.0 {
+            cost
+        } else {
+            opencode_zero_cost_price(&model, &provider, &split, ts).unwrap_or(0.0)
+        };
         add_event(target, ts, &model, cost, tokens);
     }
     (oc, routed)
@@ -3486,13 +3579,9 @@ fn devin() -> ProviderSpend {
     build_spend("devin", "Devin", data)
 }
 
-/// Devin CLI events price on Devin's own Argon promo card while it runs —
-/// it must win over cost_for's dated overlay (Google's intro card is a
-/// different rate). Every other model resolves normally.
+/// Devin CLI events price on the resolved card — Devin bills Argon and
+/// Carbon at Google's price, so cost_for's dated overlay covers them.
 fn devin_cost(model: &str, p: &pricing::Price, u: &pricing::Usage, ts: DateTime<Utc>) -> f64 {
-    if let Some(card) = pricing::devin_argon_card(model, ts.timestamp_millis()) {
-        return pricing::request_cost_at(&card, u, 200_000.0);
-    }
     cost_for(model, p, u, 200_000.0, ts)
 }
 
@@ -3582,8 +3671,12 @@ fn deepseek_harness_priced(events: Vec<providers::dsh::DshEvent>) -> (FileData, 
             cache_write_5m: ev.cache_write,
             cache_write_1h: 0.0,
         };
-        match probe_lookup(&price_key) {
-            Some(p) => add_event(
+        // An AIHubMix row no source knows prices on the gateway's own card.
+        let priced = probe_lookup(&price_key).map(|p| (price_key.clone(), p)).or_else(|| {
+            (provider == "aihubmix").then(|| probe_aihubmix_catalog(&ev.model)).flatten()
+        });
+        match priced {
+            Some((price_key, p)) => add_event(
                 bucket,
                 ts,
                 &ev.model,
@@ -3728,17 +3821,42 @@ fn agy_base(slug: &str) -> &str {
 /// picker-default `gemini-pro-*` ids name no model — the catalog aliases
 /// them to the 3.1 Pro card, so probe and display that name.
 fn agy_priced(candidate: &str) -> Option<(pricing::Price, String)> {
+    agy_priced_with(candidate, pricing::lookup)
+}
+
+fn agy_priced_with(
+    candidate: &str,
+    lookup: impl Fn(&str) -> Option<pricing::Price>,
+) -> Option<(pricing::Price, String)> {
     let probe = match candidate {
         "gemini-pro-default" | "gemini-pro-agent" => "gemini-3.1-pro",
         _ => candidate,
     };
-    if let Some(p) = pricing::lookup(probe) {
+    if let Some(p) = lookup(probe) {
         return Some((p, agy_base(probe).to_string()));
     }
     let base = agy_base(candidate);
     if base != candidate {
-        if let Some(p) = pricing::lookup(base) {
+        if let Some(p) = lookup(base) {
             return Some((p, base.to_string()));
+        }
+    }
+    None
+}
+
+/// Devin reorders Fable/Mythos slugs ("claude-5-fable", "claude-5-2-
+/// fable") where LiteLLM puts the name first ("claude-fable-5-2").
+fn fable_reorder(base: &str) -> Option<String> {
+    let rest = base.strip_prefix("claude-")?;
+    for name in ["fable", "mythos"] {
+        if let Some(ver) = rest.strip_suffix(&format!("-{name}")) {
+            if ver == "5"
+                || ver
+                    .strip_prefix("5-")
+                    .is_some_and(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+            {
+                return Some(format!("claude-{name}-{ver}"));
+            }
         }
     }
     None
@@ -3760,14 +3878,26 @@ fn devin_model(raw: &str) -> String {
     for suffix in ["-xhigh", "-light", "-low", "-medium", "-high", "-max", "-ultra", "-fast"] {
         if let Some(b) = raw.strip_suffix(suffix) {
             if suffix == "-fast" && !cognition_stem(b) {
+                // `-fast` is the premium SKU — it stays, but a Fable/
+                // Mythos reorder still applies to the stem so
+                // `claude-5-2-fable-fast` prices as `claude-fable-5-2-fast`.
+                let mut stem = b;
+                for suf in ["-xhigh", "-light", "-low", "-medium", "-high", "-max", "-ultra"] {
+                    if let Some(next) = stem.strip_suffix(suf) {
+                        stem = next;
+                    }
+                }
+                if let Some(reordered) = fable_reorder(stem) {
+                    return format!("{reordered}-fast");
+                }
                 break;
             }
             base = b;
             break;
         }
     }
-    if base == "claude-5-fable" {
-        return "claude-fable-5".into(); // LiteLLM's slug order
+    if let Some(reordered) = fable_reorder(base) {
+        return reordered;
     }
     if let Some(rest) = base.strip_prefix("gpt-") {
         let parts: Vec<&str> = rest.splitn(3, '-').collect();
@@ -3796,6 +3926,8 @@ fn cognition_stem(slug: &str) -> bool {
         }
     }
     matches!(stem, "swe-1.7" | "swe-1-7" | "swe-1.6" | "swe-1-6" | "penguin")
+        || stem == "swe-2"
+        || stem.starts_with("swe-2-")
 }
 
 /// One Kimi Code CLI wire.jsonl line → spend event. usage.record rows are
@@ -4989,6 +5121,16 @@ mod tests {
     // ---- Persistent cache: serialization roundtrip -----------------------
 
     #[test]
+    fn persisted_hours_keep_the_same_json_array_format() {
+        for hours in [vec![], vec![(495_123i64, "claude-fable-5".to_string(), 0.75, 24_000.0)]] {
+            let old = serde_json::to_string(&Some(&hours)).unwrap();
+            assert_eq!(old, serde_json::to_string(&hours).unwrap());
+            let back: Vec<(i64, String, f64, f64)> = serde_json::from_str(&old).unwrap();
+            assert_eq!(back, hours);
+        }
+    }
+
+    #[test]
     fn persist_file_roundtrips_losslessly() {
         let doc = PersistFile {
             version: PERSIST_VERSION,
@@ -5000,7 +5142,7 @@ mod tests {
                 mtime_nanos: 123_456_700, // NTFS 100ns precision must survive
                 size: 4096,
                 days: vec![(739_000, "claude-fable-5".into(), 1.25, 40_000.0)],
-                hours: Some(vec![(495_123, "claude-fable-5".into(), 0.75, 24_000.0)]),
+                hours: vec![(495_123, "claude-fable-5".into(), 0.75, 24_000.0)],
                 unpriced: vec![("mystery-model".into(), 3)],
                 probes: vec![
                     PriceProbe::Lookup {
@@ -5101,6 +5243,41 @@ mod tests {
             mult: 3.5,
         };
         assert!(!wrong_mult.still_valid());
+        // No dated feed entry names this model: an empty fingerprint
+        // vouches, a recorded one (the entry since changed/vanished)
+        // forces the re-parse.
+        let dated = PriceProbe::Dated {
+            key: "pane-test-model-that-cannot-exist".into(),
+            fingerprint: String::new(),
+        };
+        assert!(dated.still_valid());
+        let stale_dated = PriceProbe::Dated {
+            key: "pane-test-model-that-cannot-exist".into(),
+            fingerprint: "Some(0)|None|stale;".into(),
+        };
+        assert!(!stale_dated.still_valid());
+    }
+
+    /// cost_for consults dated cards after the lookup probes, so it must
+    /// record a Dated probe too — otherwise a `dated_pricing` edit would
+    /// leave cached dollars stale.
+    #[test]
+    fn cost_for_records_a_dated_probe() {
+        PROBES.with(|p| *p.borrow_mut() = Some(Vec::new()));
+        let p = pricing::Price::flat(1.0, 2.0, 0.1, 1.0);
+        let u = pricing::Usage {
+            input: 1_000_000.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write_5m: 0.0,
+            cache_write_1h: 0.0,
+        };
+        let _ = cost_for("pane-test-dated-model", &p, &u, 200_000.0, Utc::now());
+        let probes = PROBES.with(|p| p.borrow_mut().take()).unwrap_or_default();
+        assert!(probes.iter().any(|q| matches!(
+            q,
+            PriceProbe::Dated { key, .. } if key == "pane-test-dated-model"
+        )));
     }
 
     /// file_days records the pricing questions a parse asked, so the entry
@@ -6610,6 +6787,36 @@ mod tests {
         assert_eq!(tokens_sum(&twice), 1_509.0);
     }
 
+    /// Claude Code end-to-end: `claude-fable-5-2` prices on the baked
+    /// Anthropic card ($8/$40) and a `"speed":"fast"` turn bills exactly
+    /// 2× the same usage at standard speed.
+    #[test]
+    fn claude_fable52_fast_bills_two_x() {
+        let mk = |speed: &str| {
+            json!({"type": "assistant", "timestamp": "2026-11-10T10:00:00Z",
+                "requestId": format!("req_{speed}"),
+                "message": {"id": format!("msg_{speed}"), "model": "claude-fable-5-2",
+                    "usage": {"input_tokens": 1000.0, "output_tokens": 500.0, "speed": speed}}})
+            .to_string()
+        };
+        let standard = claude_run(&[mk("standard")]);
+        let fast = claude_run(&[mk("fast")]);
+        assert!(standard.unpriced.is_empty(), "standard unpriced: {:?}", standard.unpriced);
+        assert!(fast.unpriced.is_empty(), "fast unpriced: {:?}", fast.unpriced);
+        let expect = (1000.0 * 8.0 + 500.0 * 40.0) / 1e6;
+        assert!(
+            (cost_sum(&standard) - expect).abs() < 1e-9,
+            "standard {} want {}",
+            cost_sum(&standard),
+            expect
+        );
+        assert!(
+            (cost_sum(&fast) / cost_sum(&standard) - 2.0).abs() < 1e-9,
+            "fast/standard ratio {}",
+            cost_sum(&fast) / cost_sum(&standard)
+        );
+    }
+
     #[test]
     fn claude_sidechain_replay_is_deduped() {
         let parent = json!({"type": "assistant", "timestamp": "2026-07-10T10:00:00Z",
@@ -6661,6 +6868,12 @@ mod tests {
         assert_eq!(devin_model("claude-5-fable-medium"), "claude-fable-5");
         assert_eq!(devin_model("claude-5-fable-max"), "claude-fable-5");
         assert_eq!(devin_model("claude-5-fable-high"), "claude-fable-5");
+        assert_eq!(devin_model("claude-fable-5-2-xhigh"), "claude-fable-5-2");
+        assert_eq!(devin_model("claude-5-2-fable-high"), "claude-fable-5-2");
+        assert_eq!(devin_model("claude-5-2-fable-fast"), "claude-fable-5-2-fast");
+        assert_eq!(devin_model("claude-5-2-mythos-high-fast"), "claude-mythos-5-2-fast");
+        assert_eq!(devin_model("claude-5-fable-fast"), "claude-fable-5-fast");
+        assert_eq!(devin_model("claude-opus-5-5-fast"), "claude-opus-5-5-fast");
         assert_eq!(devin_model("gpt-5-6-sol-max"), "gpt-5.6-sol");
         assert_eq!(devin_model("claude-opus-4-8-medium"), "claude-opus-4-8");
         assert_eq!(devin_model("gpt-4-0125-preview"), "gpt-4-0125-preview");
@@ -6668,6 +6881,8 @@ mod tests {
         assert_eq!(devin_model("swe-1-6-fast"), "swe-1-6");
         assert_eq!(devin_model("swe-1-7-medium"), "swe-1-7");
         assert_eq!(devin_model("swe-1-7-lightning"), "swe-1-7-lightning");
+        assert_eq!(devin_model("swe-2-max-lightning-fast"), "swe-2-max-lightning");
+        assert_eq!(devin_model("swe-2-flash-high"), "swe-2-flash");
     }
 
     /// Devin review regression: `devin_model` used to strip `-fast` from
@@ -6761,12 +6976,20 @@ mod tests {
 
     #[test]
     fn agy_pricing_retries_the_base_slug_and_groups_display() {
+        // The checked-in feed's alias rules over catalog rows named as
+        // LiteLLM lists them — not whatever this machine last downloaded.
+        let lookup = pricing::shipped_feed_lookup_for_test(&[
+            ("gemini-3.1-pro-preview", pricing::Price::flat(2.0, 12.0, 0.2, 2.0)),
+            ("gemini-3-flash-preview", pricing::Price::flat(0.5, 3.0, 0.05, 0.5)),
+        ]);
+        let agy_priced = |c: &str| agy_priced_with(c, &lookup);
         // Effort-suffixed ids price at the base card and display under it.
         let (_p, display) = agy_priced("gemini-3.8-flash-high").expect("effort base prices");
         assert_eq!(display, "gemini-3.8-flash");
         // The picker default with no usable label is the Pro card.
-        let (_p, display) = agy_priced("gemini-pro-default").expect("pro default prices");
+        let (p, display) = agy_priced("gemini-pro-default").expect("pro default prices");
         assert_eq!(display, "gemini-3.1-pro");
+        assert_eq!((p.input, p.output), (2.0, 12.0));
         // Variant letters resolve through catalog aliases to the family.
         assert!(agy_priced("gemini-3-flash-b").is_some());
         // An unknown slug stays unpriced — never a guessed rate.
@@ -7024,7 +7247,7 @@ mod tests {
     /// never does. Both resolve to the same resolved card — only the
     /// effective-dated overlay differs.
     #[test]
-    fn argon_intro_card_applies_by_route_and_date() {
+    fn gemini4_intro_card_applies_by_route_and_date() {
         let card = pricing::Price::flat(4.0, 20.0, 0.20, 4.0);
         let u = pricing::Usage {
             input: 1_000_000.0,
@@ -7071,6 +7294,114 @@ mod tests {
         assert!(mix.days.keys().all(|(_, m)| m == "gemini-4-argon"));
     }
 
+    #[test]
+    fn claude_unpriced_logged_model_falls_back_to_requested_model() {
+        // A gateway answering under a name with no price (AIHubMix did
+        // this with coding-qwen4-max-preview before qwen4 had a card).
+        let line = json!({"type": "assistant", "timestamp": "2026-11-11T12:00:00Z",
+            "requestId": "req_q1", "requestedModel": "coding-qwen4-max-preview",
+            "message": {"id": "msg_q1", "model": "pane-test-unpriced-reply",
+                "usage": {"input_tokens": 1000000.0, "output_tokens": 1000000.0,
+                    "cache_read_input_tokens": 1000000.0}}})
+        .to_string();
+        let data = claude_run(std::slice::from_ref(&line));
+        let cost: f64 = data.days.values().map(|v| v.0).sum();
+        assert!((cost - 1.4561).abs() < 1e-9, "{cost}");
+        assert!(data.days.keys().all(|(_, m)| m == "coding-qwen4-max-preview"));
+        assert!(data.unpriced.is_empty());
+
+        // A priced logged model keeps its own name and card.
+        let line = json!({"type": "assistant", "timestamp": "2026-11-11T12:00:00Z",
+            "requestId": "req_o1", "requestedModel": "opus",
+            "message": {"id": "msg_o1", "model": "claude-opus-5-5",
+                "usage": {"input_tokens": 1000.0, "output_tokens": 0.0}}})
+        .to_string();
+        let data = claude_run(std::slice::from_ref(&line));
+        assert!(data.days.keys().all(|(_, m)| m == "claude-opus-5-5"));
+        assert!(data.days.values().map(|v| v.0).sum::<f64>() > 0.0);
+
+        // Neither name priced: unpriced under the logged model.
+        let line = json!({"type": "assistant", "timestamp": "2026-11-11T12:00:00Z",
+            "requestId": "req_x1", "requestedModel": "mystery-request",
+            "message": {"id": "msg_x1", "model": "mystery-reply",
+                "usage": {"input_tokens": 1000.0, "output_tokens": 0.0}}})
+        .to_string();
+        let data = claude_run(std::slice::from_ref(&line));
+        assert_eq!(data.unpriced.get("mystery-reply"), Some(&1));
+    }
+
+    /// A model nothing else prices, listed in AIHubMix's own catalog:
+    /// Claude Code, pi and DeepSeek Harness rows the gateway billed all
+    /// take the gateway's card instead of staying unpriced.
+    #[test]
+    fn aihubmix_catalog_prices_otherwise_unpriced_gateway_rows() {
+        pricing::seed_aihubmix_for_test(
+            "pane-test-gw-model",
+            pricing::Price::flat(1.0, 2.0, 0.1, 1.0),
+        );
+        // Claude Code: priced on the gateway card and named for it.
+        let line = json!({"type": "assistant", "timestamp": "2026-11-11T12:00:00Z",
+            "requestId": "req_g1",
+            "message": {"id": "msg_g1", "model": "pane-test-gw-model",
+                "usage": {"input_tokens": 1000000.0, "output_tokens": 1000000.0,
+                    "cache_read_input_tokens": 1000000.0}}})
+        .to_string();
+        let data = claude_run(std::slice::from_ref(&line));
+        let cost: f64 = data.days.values().map(|v| v.0).sum();
+        assert!((cost - 3.1).abs() < 1e-9, "{cost}");
+        assert!(data.days.keys().all(|(_, m)| m == "aihubmix/pane-test-gw-model"));
+        assert!(data.unpriced.is_empty());
+        // …also when only the requested model is listed.
+        let line = json!({"type": "assistant", "timestamp": "2026-11-11T12:00:00Z",
+            "requestId": "req_g2", "requestedModel": "pane-test-gw-model",
+            "message": {"id": "msg_g2", "model": "pane-test-gw-reply",
+                "usage": {"input_tokens": 1000000.0, "output_tokens": 0.0}}})
+        .to_string();
+        let data = claude_run(std::slice::from_ref(&line));
+        assert!((data.days.values().map(|v| v.0).sum::<f64>() - 1.0).abs() < 1e-9);
+        assert!(data.days.keys().all(|(_, m)| m == "aihubmix/pane-test-gw-model"));
+
+        // pi / omp on the aihubmix provider; the row keeps its logged name.
+        let mut seen = HashSet::new();
+        let mut data = FileData::default();
+        let line = json!({"type": "message", "id": "g3", "timestamp": "2026-11-11T12:00:00Z",
+            "message": {"role": "assistant", "provider": "aihubmix", "model": "pane-test-gw-model",
+                        "usage": {"input": 1000000.0, "output": 1000000.0, "cacheRead": 0.0,
+                                  "cacheWrite": 0.0, "totalTokens": 2000000.0}}})
+        .to_string();
+        pi_line(&mut seen, &line, &mut data);
+        let mix = take_tagged(&mut data, "aihubmix");
+        assert!((mix.days.values().map(|v| v.0).sum::<f64>() - 3.0).abs() < 1e-9);
+        assert!(mix.days.keys().all(|(_, m)| m == "pane-test-gw-model"));
+        assert!(mix.unpriced.is_empty());
+        // The same model on another pi provider is not AIHubMix's to price.
+        let mut seen = HashSet::new();
+        let mut data = FileData::default();
+        pi_line(&mut seen, &line.replace("\"aihubmix\"", "\"anthropic\""), &mut data);
+        assert_eq!(data.days.values().map(|v| v.0).sum::<f64>(), 0.0);
+        assert_eq!(data.unpriced.len(), 1);
+
+        // Claude Code logs don't record the endpoint: a Claude-named id
+        // may be a native Anthropic session, so the gateway's card must
+        // not price it even when AIHubMix lists it.
+        pricing::seed_aihubmix_for_test(
+            "claude-pane-test-family",
+            pricing::Price::flat(9.0, 9.0, 0.9, 9.0),
+        );
+        let t = ClaudeTokens {
+            input: 1_000_000.0,
+            output: 0.0,
+            cache_read: 0.0,
+            w5m: 0.0,
+            w1h: 0.0,
+            fast: false,
+        };
+        let at = DateTime::parse_from_rfc3339("2026-11-11T12:00:00Z").unwrap().with_timezone(&Utc);
+        assert!(claude_aihubmix_cost("claude-pane-test-family", &t, at).is_none());
+        assert!(claude_aihubmix_cost("anthropic/claude-pane-test-family", &t, at).is_none());
+        assert!(claude_aihubmix_cost("pane-test-gw-model", &t, at).is_some());
+    }
+
     /// Claude Code's Messages API can't serve Gemini, so a Gemini slug in
     /// these logs always crossed a gateway (AIHubMix): price it on the
     /// gateway card, leave it on the Claude card.
@@ -7084,6 +7415,24 @@ mod tests {
         let data = claude_run(std::slice::from_ref(&line));
         assert_eq!(data.days.values().map(|v| v.0).sum::<f64>(), 4.0);
         assert!(data.days.keys().all(|(_, m)| m == "gemini-4-argon"));
+    }
+
+    /// `hy4` is Tencent's model on AIHubMix's Anthropic-compatible
+    /// endpoint — Claude Code logs it bare, so it prices the gateway
+    /// card ($0.8823 in / $2.647 out / $0.4412 cache read per MTok) and
+    /// stays on the Claude card until split_aihubmix_routed moves it.
+    #[test]
+    fn claude_hy4_rows_price_on_the_gateway_card() {
+        let line = json!({"type": "assistant", "timestamp": "2026-10-14T12:00:00Z",
+            "requestId": "req_h1",
+            "message": {"id": "msg_h1", "model": "hy4",
+                "usage": {"input_tokens": 1000000.0, "output_tokens": 1000000.0,
+                    "cache_read_input_tokens": 1000000.0}}})
+        .to_string();
+        let data = claude_run(std::slice::from_ref(&line));
+        let cost: f64 = data.days.values().map(|v| v.0).sum();
+        assert!((cost - 3.9705).abs() < 1e-9, "{cost}");
+        assert!(data.days.keys().all(|(_, m)| m == "hy4"));
     }
 
     /// `deepseek-flash` is AIHubMix's alias for deepseek-v4.1-flash-1017 —
@@ -7172,6 +7521,18 @@ mod tests {
         assert!((total(&mix) - 0.825).abs() < 1e-9, "{}", total(&mix));
         assert!(mix.days.keys().all(|(_, m)| m == "MiniMax-M3.1-Flash"));
 
+        // A `tencent/`-prefixed hy4 on an aihubmix route still prices the
+        // gateway card ($0.8823 + $2.647 per MTok) in the aihubmix bucket.
+        let (ds, mix) = deepseek_harness_priced(vec![ev(
+            "2026-10-17T09:00:00Z",
+            "aihubmix",
+            "tencent/hy4",
+            0.0,
+        )]);
+        assert!(ds.days.is_empty());
+        assert!((total(&mix) - 3.5293).abs() < 1e-9, "{}", total(&mix));
+        assert!(mix.days.keys().all(|(_, m)| m == "tencent/hy4"));
+
         // A foreign provider contributes to neither bucket.
         let (ds, mix) = deepseek_harness_priced(vec![ev(
             "2026-10-17T09:00:00Z",
@@ -7182,14 +7543,27 @@ mod tests {
         assert!(ds.days.is_empty() && mix.days.is_empty());
     }
 
-    /// DeepSeek and Gemini rows move to AihubMix only when a key exists —
-    /// otherwise they stay on Claude (DeepSeek has its own Anthropic
-    /// endpoint). Qwen always moves; its only path here is the gateway.
+    /// DeepSeek, Gemini and Hy4 rows move to AihubMix only when a key
+    /// exists — otherwise they stay on Claude (DeepSeek and Tencent have
+    /// their own endpoints). Qwen always moves; its only path here is
+    /// the gateway.
     #[test]
     fn aihubmix_routed_rows_split_by_configuration() {
         let build = || {
             let mut all = FileData::default();
-            for m in ["claude-opus-5-5", "deepseek-flash", "gemini-4-argon", "qwen3.8-max"] {
+            for m in [
+                "claude-opus-5-5",
+                "deepseek-flash",
+                "gemini-4-argon",
+                "hy4",
+                "tencent/hy4",
+                "aihubmix/hy4",
+                "qwen3.8-max",
+                "coding-qwen4-max-preview",
+                "aihubmix/coding-qwen4-max-preview",
+                "aihubmix/qwen5-new",
+                "aihubmix/brand-new-model",
+            ] {
                 all.days.insert((1, m.to_string()), (1.0, 1.0));
                 all.hours.insert((2, m.to_string()), (1.0, 1.0));
             }
@@ -7201,19 +7575,34 @@ mod tests {
             v.sort();
             v.join(",")
         };
-        // Unconfigured: only qwen moves.
+        // Unconfigured: only qwen moves; hy4 stays on Claude like
+        // deepseek and gemini.
         let mut all = build();
         let moved = split_aihubmix_routed(&mut all, false);
-        assert_eq!(names(&moved), "qwen3.8-max");
+        assert_eq!(
+            names(&moved),
+            "aihubmix/coding-qwen4-max-preview,aihubmix/qwen5-new,coding-qwen4-max-preview,qwen3.8-max"
+        );
+        assert!(all.days.keys().any(|(_, m)| m == "aihubmix/brand-new-model"));
         assert!(all.days.keys().any(|(_, m)| m == "deepseek-flash"));
-        // Configured: deepseek, gemini, qwen move — days, hours and the
-        // unpriced tally alike; claude stays.
+        assert!(all.days.keys().any(|(_, m)| m == "hy4"));
+        assert!(all.days.keys().any(|(_, m)| m == "tencent/hy4"));
+        assert!(all.days.keys().any(|(_, m)| m == "aihubmix/hy4"));
+        // Configured: deepseek, gemini, hy4 (bare or explicitly
+        // AIHubMix-prefixed), qwen move — days, hours and the unpriced
+        // tally alike; claude and tencent's own endpoint stay.
         let mut all = build();
         let moved = split_aihubmix_routed(&mut all, true);
-        assert_eq!(names(&moved), "deepseek-flash,gemini-4-argon,qwen3.8-max");
-        assert_eq!(moved.hours.len(), 3);
+        assert_eq!(
+            names(&moved),
+            "aihubmix/brand-new-model,aihubmix/coding-qwen4-max-preview,aihubmix/hy4,aihubmix/qwen5-new,coding-qwen4-max-preview,deepseek-flash,gemini-4-argon,hy4,qwen3.8-max"
+        );
+        assert_eq!(moved.hours.len(), 9);
         assert_eq!(moved.unpriced["deepseek-flash"], 1);
-        assert!(all.days.keys().all(|(_, m)| m == "claude-opus-5-5"));
+        assert!(all
+            .days
+            .keys()
+            .all(|(_, m)| m == "claude-opus-5-5" || m == "tencent/hy4"));
     }
 
     /// A prefixed Argon spelling on a verified AIHubMix route still
@@ -7231,6 +7620,25 @@ mod tests {
         let mix = take_tagged(&mut data, "aihubmix");
         assert_eq!(mix.days.values().map(|v| v.0).sum::<f64>(), 4.0);
         assert!(mix.days.keys().all(|(_, m)| m == "google/gemini-4-argon"));
+    }
+
+    /// A `tencent/`-prefixed hy4 on a verified AIHubMix route still bills
+    /// the gateway card ($0.8823 in / $2.647 out per MTok) — the narrow
+    /// scoped match is only for unprovenanced Claude rows.
+    #[test]
+    fn pi_aihubmix_tencent_hy4_prices_the_gateway_card() {
+        let mut seen = HashSet::new();
+        let mut data = FileData::default();
+        let line = json!({"type": "message", "id": "h9", "timestamp": "2026-10-14T12:00:00Z",
+            "message": {"role": "assistant", "provider": "aihubmix", "model": "tencent/hy4",
+                        "usage": {"input": 1000000.0, "output": 1000000.0, "cacheRead": 0.0,
+                                  "cacheWrite": 0.0, "totalTokens": 2000000.0}}})
+        .to_string();
+        pi_line(&mut seen, &line, &mut data);
+        let mix = take_tagged(&mut data, "aihubmix");
+        let total: f64 = mix.days.values().map(|v| v.0).sum();
+        assert!((total - 3.5293).abs() < 1e-9, "{total}");
+        assert!(mix.days.keys().all(|(_, m)| m == "tencent/hy4"));
     }
 
     /// Hermes rows price on the route-scoped slug end to end — the dated
@@ -7280,18 +7688,31 @@ mod tests {
             cache_write_5m: 0.0,
             cache_write_1h: 0.0,
         };
-        // Promo window: $1 in + $5 out = $6; 1M cached input = $0.05.
+        // Devin bills Argon and Carbon at Google's price: intro window
+        // $2 in + $10 out = $12; 1M cached input = $0.10.
         assert_eq!(
             devin_cost("gemini-4-argon", &card, &io, ts("2026-10-14T12:00:00Z")),
-            6.0
+            12.0
         );
         assert_eq!(
             devin_cost("gemini-4-argon", &card, &cr, ts("2026-10-14T12:00:00Z")),
-            0.05
+            0.10
+        );
+        assert_eq!(
+            devin_cost("gemini-4-carbon", &card, &io, ts("2026-10-14T12:00:00Z")),
+            12.0
+        );
+        assert_eq!(
+            devin_cost("gemini-4-carbon", &card, &cr, ts("2026-10-14T12:00:00Z")),
+            0.10
         );
         // After the promo the resolved card applies ($4 + $20).
         assert_eq!(
             devin_cost("gemini-4-argon", &card, &io, ts("2026-12-02T12:00:00Z")),
+            24.0
+        );
+        assert_eq!(
+            devin_cost("gemini-4-carbon", &card, &io, ts("2026-12-02T12:00:00Z")),
             24.0
         );
         // Non-Argon slugs fall through to cost_for untouched.
@@ -7557,12 +7978,37 @@ mod tests {
     }
 
     #[test]
+    fn opencode_zero_cost_rows_price_through_the_chain() {
+        use providers::opencode::TokenSplit;
+        pricing::seed_price_for_test("pane-test-oc-model", pricing::Price::flat(1.0, 4.0, 0.1, 1.25));
+        let split = TokenSplit { input: 1e6, output: 1e6, cache_read: 1e6, cache_write: 1e6 };
+        let row = |cost: f64, model: &str, provider: &str| {
+            (1_794_857_000_000.0, cost, 2e6, model.to_string(), provider.to_string(), split)
+        };
+        let (oc, _) = fold_opencode_data([
+            // Go row OpenCode left at $0 → $1 + $4 + $0.10 + $1.25.
+            row(0.0, "pane-test-oc-model", "opencode-go"),
+            // A recorded cost always wins.
+            row(0.5, "pane-test-oc-model", "opencode-go"),
+            // Free SKUs, Zen, and unknown models keep OpenCode's $0.
+            row(0.0, "pane-test-oc-model-free", "opencode-go"),
+            row(0.0, "pane-test-oc-model", "opencode"),
+            row(0.0, "pane-test-oc-unknown", "opencode-go"),
+        ]);
+        assert!((cost_sum(&oc) - (6.35 + 0.5)).abs() < 1e-9, "{}", cost_sum(&oc));
+        // Every row still counts its tokens, and nothing is flagged ⚠.
+        assert_eq!(oc.days.values().map(|v| v.1).sum::<f64>(), 10e6);
+        assert!(oc.unpriced.is_empty());
+    }
+
+    #[test]
     fn opencode_provider_wins_over_stepfun_prefixed_model() {
         // An aihubmix-routed row keeps its card even when the model slug
         // itself would match StepFun — provider overrides stay.
+        let none = providers::opencode::TokenSplit::default();
         let (_oc, routed) = fold_opencode_data([
-            (1000.0, 1.0, 10.0, "aihubmix/step-3.7-flash".into(), "aihubmix".into(), [0.0; 4]),
-            (1000.0, 2.0, 20.0, "stepfun/step-3.7-flash".into(), "openrouter".into(), [0.0; 4]),
+            (1000.0, 1.0, 10.0, "aihubmix/step-3.7-flash".into(), "aihubmix".into(), none),
+            (1000.0, 2.0, 20.0, "stepfun/step-3.7-flash".into(), "openrouter".into(), none),
         ]);
         assert_eq!(cost_sum(&routed.aihubmix), 1.0);
         assert_eq!(cost_sum(&routed.stepfun), 2.0);
@@ -7576,11 +8022,11 @@ mod tests {
     #[test]
     fn opencode_routes_commandcode_and_muse_rows_to_their_cards() {
         let (oc, routed) = fold_opencode_data([
-            (1000.0, 0.3, 30.0, "meta/muse-spark-1.3-contributor".into(), "commandcode".into(), [0.0; 4]),
+            (1000.0, 0.3, 30.0, "meta/muse-spark-1.3-contributor".into(), "commandcode".into(), providers::opencode::TokenSplit::default()),
             // Paid from Command Code credits even though the slug is StepFun's.
-            (1000.0, 0.1, 10.0, "step-3.7-flash".into(), "commandcode".into(), [0.0; 4]),
-            (1000.0, 0.0, 15.0, "muse-spark-1.3-contributor".into(), "muse-code".into(), [0.0; 4]),
-            (1000.0, 4.0, 40.0, "gpt-test".into(), "openai".into(), [0.0; 4]),
+            (1000.0, 0.1, 10.0, "step-3.7-flash".into(), "commandcode".into(), providers::opencode::TokenSplit::default()),
+            (1000.0, 0.0, 15.0, "muse-spark-1.3-contributor".into(), "muse-code".into(), providers::opencode::TokenSplit::default()),
+            (1000.0, 4.0, 40.0, "gpt-test".into(), "openai".into(), providers::opencode::TokenSplit::default()),
         ]);
         assert!((cost_sum(&routed.commandcode) - 0.4).abs() < 1e-9);
         assert_eq!(tokens_sum(&routed.commandcode), 40.0);
@@ -7592,12 +8038,12 @@ mod tests {
     #[test]
     fn opencode_routed_merge_keeps_every_bucket() {
         let (_, mut a) = fold_opencode_data([
-            (1000.0, 1.0, 10.0, "m".into(), "commandcode".into(), [0.0; 4]),
-            (1000.0, 2.0, 20.0, "m".into(), "aihubmix".into(), [0.0; 4]),
+            (1000.0, 1.0, 10.0, "m".into(), "commandcode".into(), providers::opencode::TokenSplit::default()),
+            (1000.0, 2.0, 20.0, "m".into(), "aihubmix".into(), providers::opencode::TokenSplit::default()),
         ]);
         let (_, b) = fold_opencode_data([
-            (1000.0, 3.0, 30.0, "m".into(), "commandcode".into(), [0.0; 4]),
-            (1000.0, 0.0, 5.0, "m".into(), "muse".into(), [0.0; 4]),
+            (1000.0, 3.0, 30.0, "m".into(), "commandcode".into(), providers::opencode::TokenSplit::default()),
+            (1000.0, 0.0, 5.0, "m".into(), "muse".into(), providers::opencode::TokenSplit::default()),
         ]);
         a.merge(b);
         assert_eq!(cost_sum(&a.commandcode), 4.0);
@@ -7610,7 +8056,7 @@ mod tests {
         // OpenCode's tokens (input 6 + output 12) leave out 100 cache-read
         // and 2 cache-write tokens; the Command Code and Muse cards count
         // them, like their CLIs do. Other cards keep OpenCode's count.
-        let split = [6.0, 12.0, 100.0, 2.0];
+        let split = providers::opencode::TokenSplit { input: 6.0, output: 12.0, cache_read: 100.0, cache_write: 2.0 };
         let (oc, routed) = fold_opencode_data([
             (1000.0, 0.5, 18.0, "m".into(), "commandcode".into(), split),
             (1000.0, 0.5, 18.0, "m".into(), "opencode-go".into(), split),
@@ -7627,9 +8073,9 @@ mod tests {
         // The Muse plugin logs $0; a model no catalog knows is flagged
         // unpriced (tokens still count) instead of passing as free.
         let (_, routed) = fold_opencode_data([
-            (1000.0, 0.0, 18.0, "muse-test-unknown".into(), "muse-code".into(), [6.0, 12.0, 100.0, 0.0]),
+            (1000.0, 0.0, 18.0, "muse-test-unknown".into(), "muse-code".into(), providers::opencode::TokenSplit { input: 6.0, output: 12.0, cache_read: 100.0, cache_write: 0.0 }),
             // A carried cost above zero is kept as-is.
-            (1000.0, 0.25, 18.0, "muse-test-unknown".into(), "muse".into(), [6.0, 12.0, 0.0, 0.0]),
+            (1000.0, 0.25, 18.0, "muse-test-unknown".into(), "muse".into(), providers::opencode::TokenSplit { input: 6.0, output: 12.0, cache_read: 0.0, cache_write: 0.0 }),
         ]);
         assert_eq!(routed.muse.unpriced.get("muse-test-unknown"), Some(&1));
         assert_eq!(tokens_sum(&routed.muse), 118.0 + 18.0);
@@ -8113,14 +8559,6 @@ cached_input_price = 0.0
         let kimi = split_kimi_routed(&mut k);
         assert_eq!(kimi.hours.get(&(hour, "k3".into())), Some(&(2.0, 200.0)));
         assert!(k.hours.is_empty());
-    }
-
-    #[test]
-    fn needs_hours_backfill_only_for_recent_unbucketed_files() {
-        let now = SystemTime::now();
-        assert!(needs_hours_backfill(true, now - Duration::from_secs(86_400)));
-        assert!(!needs_hours_backfill(true, now - Duration::from_secs(10 * 86_400)));
-        assert!(!needs_hours_backfill(false, now - Duration::from_secs(86_400)));
     }
 
     /// window_totals: None before the first completed scan, then sums the

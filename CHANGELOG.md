@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Fork additions (paoqiyubeipan/pane, on top of upstream 0.5.6)
 
 - **Command Code card.** Reads the key `commandcode login` saved (or a
   pasted key / `COMMAND_CODE_API_KEY`): 5-hour, weekly and monthly
@@ -26,8 +26,145 @@
   API prices, Vibe at Mistral's prices (or your `config.toml` rates).
   OpenCode requests made through the Command Code and Muse plugins move
   from the OpenCode card to these cards.
-- Updated the secure-connection (rustls), DeepSeek Harness log reader
-  (zstd) and build (Vite) libraries to fix known security advisories.
+
+## 0.5.6 — 2026-11-23
+
+### Fixed
+- **Claude Ultra accounts show "Ultra" (#332, #337).** Anthropic renamed
+  Max 20x to Ultra, but Claude Code still saves both plans as "max", so
+  the card showed "Max". Pane now reads the plan's rate-limit tier to
+  tell them apart. Thanks @SayDing for the report.
+
+### Maintenance
+- Removed unused code, styles and a JavaScript package, and an old
+  spend-cache upgrade step that no supported version needs anymore
+  (#326, #333, #334, #335, #336). No changes to how Pane behaves.
+- Tests now run automatically on every pull request (#331), and four
+  Windows-only test failures are fixed (#330).
+
+## 0.5.5 — 2026-11-17
+
+### Fixed
+- **OpenCode Go spend shows dollars again (#327).** OpenCode writes a cost of
+  $0 for models its own price list doesn't know yet (Qwen 4 Max) and
+  for many Go-plan messages since early November. Pane now estimates spend
+  for those messages when it has a price. Free models, OpenCode Zen
+  messages, and models Pane cannot price keep OpenCode's recorded cost.
+  Go quota meters are unchanged.
+
+### Security
+- **Library security updates (#325).** Updated the bundled SQLite
+  (CVE-2026-119375), the QUIC networking library and the trusted root
+  certificates, and replaced a few withdrawn library versions. No
+  changes to how Pane behaves.
+
+### Maintenance
+- Release builds now run on Node 24 (#324), and the test suite no
+  longer fails on dates or on data cached on the build machine (#323).
+
+## 0.5.4 — 2026-11-13
+
+0.5.4 also ships everything listed under 0.5.3, which was published
+briefly and pulled back.
+
+### Added
+- **Qwen Token Plan card (#319).** If Qwen Code is set up on QwenCloud's Token
+  Plan, Pane spots it from Qwen Code's own settings with nothing to set
+  up. The card says "Token Plan", shows today's and this month's
+  requests, Usage Trend and Today / Yesterday / Last 30 Days spend, and
+  its Dashboard link opens QwenCloud's Token Plan Usage page. QwenCloud
+  shows the plan's Credits quota only on its website, not to API keys,
+  so Pane doesn't draw a quota bar. A separate Coding Plan key saved in
+  Pane still shows its Coding Plan quotas, and the Token Plan key is
+  never sent to Alibaba's Coding Plan console.
+- **StepFun card shows Usage Trend and spend rows (#320)** (Today / Yesterday /
+  Last 30 Days) like DeepSeek's card. They stay on the card in a month
+  with no local StepFun usage; the trend is a flat line until usage is
+  logged.
+- **SWE-2 models are priced (#321).** Cognition's SWE-2 and SWE-2 Flash show
+  $0.00 (free) instead of counting tokens with no rate, and SWE-2 Max
+  Lightning prices at its promo card — $1 in / $5 out / $0.10 cached
+  input per million tokens ("83% off until 2027-01-01"). Devin's
+  `-fast` mode and effort tails stay on the same card, matching SWE-1.
+
+### Changed
+- **Removed the Step Plan tier picker from Settings (#320).** A plan-only
+  StepFun key still shows a "Plan Credits" estimate from your logs.
+
+### Fixed
+- **Qwen4 Max Preview in Qwen Code is priced (#319).** `qwen4-max-preview`
+  (logged as `qwen4.0-max-preview`) has no published per-token price,
+  so it's estimated at AIHubMix's rate for the same model ($0.353 in /
+  $1.059 out per million tokens) instead of showing $0.
+- **Qwen Token Plan card no longer links to the Coding Plan console (#319)**,
+  a different Alibaba product.
+- **StepFun no longer shows the same amount twice (#320)** when the whole
+  balance is vouchers.
+
+
+## 0.5.3 — 2026-11-11 (pulled back; shipped in 0.5.4)
+
+### Added
+- **New AIHubMix models price themselves (#317).** When you use a model
+  through AIHubMix that no price list knows yet, Pane now looks it up
+  in AIHubMix's own public price list and prices it at what AIHubMix
+  charges, instead of showing tokens with no dollar amount. This covers
+  Claude Code, pi / oh-my-pi, Hermes and DeepSeek Harness sessions
+  routed through AIHubMix. The list is only downloaded if you use
+  AIHubMix.
+
+### Fixed
+- **Qwen4 Max Preview via AIHubMix in Claude Code is priced (#314).** AIHubMix
+  answers `coding-qwen4-max-preview` requests as `qwen4-max-preview`,
+  which has no price, so the AIHubMix card counted the tokens at $0.
+  When the logged model can't be priced, Pane now prices the row by the
+  model Claude Code asked for.
+
+### Security
+- **Updater and framework update (#315).** Updated the auto-updater and
+  the Tauri app framework to fix known security advisories in the zip
+  library they include. Pane's updates are a signed installer rather
+  than a zip file, so this was a precaution.
+
+## 0.5.2 — 2026-11-11
+
+### Added
+- **New models get priced sooner (#311).** OpenRouter's model list is
+  now a price source alongside LiteLLM and models.dev, and Pane's own
+  price list updates without an app update — new prices and promos
+  reach you within hours.
+
+### Fixed
+- **Gemini 4 Carbon is priced (#311).** Google's intro $2 / $10 per
+  million tokens ($0.10 cache read) applies through Nov 30, then the
+  standard $4 / $20 card takes over on Dec 1 — same promo Google runs
+  for Argon.
+- **Devin's Gemini 4 Argon bills at Google's price (#311).** Devin
+  charges Argon and Carbon at Google's rates, so its turns now price at
+  $2 / $10 instead of Devin's old $1 / $5 picker card.
+- **Coding Qwen4 Max Preview through AIHubMix (#312).** Claude Code sessions
+  using `coding-qwen4-max-preview` were left unpriced on the Claude
+  card. They now show on the AIHubMix card at AIHubMix's price
+  ($0.353 in / $1.059 out / $0.0441 cache read / $0.4412 cache write
+  per million tokens).
+
+## 0.5.1 — 2026-11-10
+
+### Fixed
+- **Claude Fable 5.2 and Mythos 5.2 are priced (#308).** Devin, Claude
+  Code and the other spend cards now count them at Anthropic's $8 / $40
+  per million tokens (fast mode 2×) instead of leaving them unpriced.
+  Once the public price lists add the models, their rates take over.
+- **Claude Code + Tencent Hy4 through AIHubMix (#309).** Claude Code
+  sessions using `hy4` via AIHubMix were left unpriced on the Claude
+  card. With an AIHubMix key in Pane they now show on the AIHubMix card
+  at AIHubMix's price ($0.8823 in / $2.647 out / $0.4412 cache read per
+  million tokens).
+
+### Security
+- **Library updates (#306).** Updated the secure-connection (rustls),
+  DeepSeek Harness log reader (zstd) and build (Vite) libraries to fix
+  known security advisories.
 
 ## 0.5.0 — 2026-10-28
 

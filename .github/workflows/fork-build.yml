@@ -6,7 +6,7 @@ name: Fork build
 
 on:
   push:
-    branches: ["add-commandcode-muse-mistral"]
+    branches: ["add-commandcode-muse-mistral", "merge-upstream-*"]
   workflow_dispatch:
 
 jobs:

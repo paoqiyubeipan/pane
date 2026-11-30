@@ -18,6 +18,20 @@ Ground rules that apply to every provider:
   endpoint and written back to the CLI's credential file, keeping the CLI
   signed in — identical to what the CLI does itself.
 
+Where local spend prices come from, for every card below: Pane's own
+price list
+([`pricing/supplement.json`](../pricing/supplement.json), fetched from
+this repo every 6 hours), then the LiteLLM and models.dev catalogs, then
+vendor-published rates built into Pane, then OpenRouter's public model
+list for models none of the others know yet. One exception: Kimi /
+Moonshot models use Moonshot's published rates built into Pane ahead of
+the public catalogs, which mix in reseller prices. Rows billed by
+AihubMix have one more fallback — see [AihubMix](#aihubmix). Catalogs refresh daily, and
+hourly while an unpriced model is around. Dated prices (promos, announced
+price changes) are applied by each request's own timestamp. A model no
+source can price keeps its token count and shows as unpriced — never a
+guessed dollar amount.
+
 ---
 
 ## Claude (Claude Code)
@@ -38,6 +52,10 @@ Ground rules that apply to every provider:
   `api.anthropic.com/api/organizations/<org>/reset_rate_limits`
   (spending a banked reset);
   `platform.claude.com/v1/oauth/token` (refresh, written back).
+- **Plan label:** `subscriptionType` from the credentials file; a `max`
+  account whose `rateLimitTier` ends in `_max_20x` reports `ultra`
+  (shown as **Ultra**; Anthropic's 2026-10-30 rename of Max 20x — Claude
+  Code still writes `max` for both). Max 5x stays `max`.
 - **Shows:** Session + Weekly windows, per-model weeklies, Extra Usage
   overage, and the Cloud session credits bar (`iguana_necktie`) — the
   included dollar credit for Claude Code cloud sessions, counting down
@@ -56,7 +74,13 @@ Ground rules that apply to every provider:
   oh-my-pi writes the same format under `~\.omp\agent\sessions`, and
   Step Code under `~\.stepcode\agent\sessions`)
   fold into this card's spend — pi's own recorded cost when present,
-  catalog pricing otherwise.
+  catalog pricing otherwise. Claude Fable 5.2 / Mythos 5.2 price at
+  Anthropic's published card ($8 in / $40 out / $0.20 cache read /
+  $10 5-min and $16 1-hour cache writes; fast mode 2×) until the
+  catalogs carry them. A gateway can answer under a different model
+  name than the one Claude Code asked for; when the logged name has no
+  price, the row is priced and named by the log line's
+  `requestedModel` instead.
 - **Weekly capacity row:** while the Weekly window runs, Pane sums what
   this card's logs recorded inside it and estimates what 100% of the
   limit is worth — tokens plus API-equivalent dollars (list prices, not
@@ -164,7 +188,12 @@ Ground rules that apply to every provider:
   is unreachable, meters fall back to the old local computation from
   `opencode*.db` (rolling 5-hour session, UTC Monday-start week, monthly
   cycle anchored to your first-ever Go usage) — the fallback counts
-  this PC only. Dollar spend rows are always computed locally.
+  this PC only. Dollar spend rows are always computed locally, from
+  the cost OpenCode records per message. When OpenCode records `$0`
+  with real tokens (its own price table doesn't know the model, e.g.
+  brand-new `qwen4-max` on Go), Pane prices the tokens through its own
+  price chain instead. `-free` / `:free` models, Zen (`opencode`)
+  rows, and models no source prices stay at OpenCode's `$0`.
 
 ## GitHub Copilot
 
@@ -198,7 +227,16 @@ Ground rules that apply to every provider:
 - **Calls:** Devin's `GetUserStatus` RPC.
 - **Shows:** weekly/daily quota, extra balance, plan; local spend from
   Devin CLI and Devin Next sessions (cloud Devin sessions bill ACUs and
-  keep no local logs, so they can't be priced).
+  keep no local logs, so they can't be priced). Effort tails
+  (`claude-fable-5-2-xhigh`) price at the base model's rates; Fable 5.2
+  uses the same built-in Anthropic card as the Claude card. Gemini 4
+  Argon and Carbon price at Google's rates: $2 in / $10 out / $0.10
+  cache read through Nov 30, 2026 (Pacific time), then $4 / $20 / $0.20.
+  Cognition's own models use built-in cards: SWE-1.6 / SWE-1.7 / Penguin
+  $0.50 / $2.50 / $0.20 (Lightning $2.50 / $12.50 / $1.00); SWE-2 and
+  SWE-2 Flash are free ($0.00, no ⚠); SWE-2 Max Lightning $1 / $5 /
+  $0.10 cache read at its promo rate. Devin's `-fast` mode on these
+  models bills at the same card, not a 2× fast tier.
 
 ## Droid (Factory)
 
@@ -362,20 +400,18 @@ Ground rules that apply to every provider:
   and a 200 proves the key is real.
 - **Shows:** a Prepaid/Postpaid plan chip with Balance (and Vouchers
   when any are held) plus a "Credits used" percent bar metered against
-  the highest balance Pane has seen locally. .ai accounts display in
-  USD; .com accounts bill in CNY and display in ¥. A Step Plan
-  subscription can't be detected over the API — `/step_plan/v1/models`
-  answers 200 for any valid key, subscribed or not — so the plan side
-  is opt-in: pick your tier in Settings → API keys → StepFun (Flash
-  Mini 400M / Plus 1,600M / Pro 8,000M / Max 40,000M) and the card
-  shows both pots. The "Wallet" bar stays live from the API
-  (pay-as-you-go clients on `/v1` drain it) while "Plan Credits"
-  estimates this month's plan Credits from local logs (USD spend × 7,
-  since 1M Credit = ¥1 at model list price). StepFun's API has no
-  plan-quota endpoint — the estimate is all it can show, it clears at
-  month end like the real pool, and it counts every `step-*` row the
-  log scan finds, so wallet-billed clients inflate it; the Wallet bar
-  is the authoritative number. Local spend for `step-*`
+  the highest balance Pane has seen locally. When the whole balance is
+  vouchers, only the Balance row shows (no duplicate Vouchers row).
+  .ai accounts display in USD; .com accounts bill in CNY and display
+  in ¥. Usage Trend and Today / Yesterday / Last 30 Days spend rows
+  stay on the card even in a month with no local StepFun usage (the
+  trend draws as a flat line until usage is logged). A
+  Step Plan subscription can't be detected over the API —
+  `/step_plan/v1/models` answers 200 for any valid key, subscribed or
+  not — and StepFun's API has no plan-quota endpoint, so a plan-only
+  key (one the wallet endpoints reject) shows a "Plan Credits" text
+  estimate of this month's Credits from local logs (USD spend × 7,
+  since 1M Credit = ¥1 at model list price). Local spend for `step-*`
   models used through
   Claude Code, Codex, or OpenCode against the Step Plan endpoint routes
   to this card (models.dev catalog, falling back to baked StepFun list
@@ -595,19 +631,36 @@ Ground rules that apply to every provider:
   Code sessions pointed at AihubMix's Anthropic-compatible endpoint
   (qwen-family models in `~\.claude\projects\` logs, matched
   case-insensitively) are re-routed here from the Claude card, the same
-  way MiniMax-routed sessions are. When an AihubMix key is configured,
-  DeepSeek and Gemini rows move the same way (e.g. the `deepseek-flash`
-  alias for deepseek-v4.1-flash, and Gemini 4 Argon). Claude Code logs
-  don't record which gateway served a request, so this is a best guess:
-  qwen rows are assumed to come via AihubMix (sessions run through
-  Alibaba's own Anthropic-compatible proxy would land here too), and so
-  are DeepSeek and Gemini rows once an AihubMix key is configured —
-  sessions run against DeepSeek's own Anthropic-compatible endpoint, or
-  another gateway that serves bare `gemini-*` slugs, would land here
-  too, including history from before the key was added. Without an
-  AihubMix key those rows stay on the Claude card.
+  way MiniMax-routed sessions are. That includes AihubMix's
+  `coding-qwen4-max-preview` Token Plan model, priced at AihubMix's
+  published card ($0.353 in / $1.059 out / $0.0441 cache read /
+  $0.4412 cache write); AihubMix logs those replies as
+  `qwen4-max-preview`, so Pane prices them by the requested model.
+  When an AihubMix key is configured,
+  DeepSeek, Gemini and Hy4 (`hy4`) rows move the same way (e.g. the
+  `deepseek-flash` alias for deepseek-v4.1-flash, and Gemini 4 Argon).
+  Claude Code logs don't record which gateway served a request, so this
+  is a best guess: qwen rows are assumed to come via AihubMix (sessions
+  run through Alibaba's own Anthropic-compatible proxy would land here
+  too), and so are DeepSeek, Gemini and Hy4 rows once an AihubMix key
+  is configured — sessions run against DeepSeek's or Tencent's own
+  Anthropic-compatible endpoints, or another gateway that serves bare
+  `gemini-*`/`hy4` slugs, would land here too, including history from
+  before the key was added. Without an AihubMix key those rows stay on
+  the Claude card.
   pi / oh-my-pi session rows carrying `provider: "aihubmix"` fold in
   the same way.
+- **New models:** when a row AihubMix billed uses a model no other
+  source can price, Pane prices it from AihubMix's own public price
+  list (`aihubmix.com/api/v1/models`, fetched without a key, about once
+  a day and only on PCs that use AihubMix). This applies to pi /
+  oh-my-pi, Hermes and DeepSeek Harness rows on the `aihubmix` route,
+  and to Claude Code rows whose model nothing else knows — those are
+  named `aihubmix/<model>` and move to this card when a key is set up.
+  Claude-named models are left out of that, because Claude Code's logs
+  can't tell a native Anthropic session from a gateway one.
+  Prices Pane already has are never replaced by this list, and
+  image / video / embedding models are not priced from it.
 
 ## One/New API
 
@@ -664,7 +717,7 @@ Ground rules that apply to every provider:
   JSON is `providerId`, `displayName`, `plan`, `lines`, `fetchedAt` —
   no dashboard URL, origin, or secrets.
 
-## Qwen Code (Alibaba Coding Plan)
+## Qwen Code (Alibaba Coding Plan / QwenCloud Token Plan)
 
 - **Reads:** pasted key (Settings), `BAILIAN_TOKEN_PLAN_API_KEY` (the env
   var Qwen Code itself uses), or `DASHSCOPE_API_KEY`; local spend from
@@ -679,6 +732,23 @@ Ground rules that apply to every provider:
   RPC rejects the key, the card falls back to local request/token counts
   for today and the month. Spend rows and the donut slice come from the
   local ledger either way.
+- **Token Plan:** when Qwen Code's own `~\.qwen\settings.json` points
+  at QwenCloud's Token Plan (the active `model.baseUrl` contains
+  `token-plan`; `providerMetadata.token-plan` counts only when no base
+  URL is set), the Token Plan key (`BAILIAN_TOKEN_PLAN_API_KEY` /
+  `QWENCLOUD_TOKEN_PLAN_API_KEY`, from the process or the settings'
+  `env` block) is never sent to the Coding Plan console. Only a
+  different key pasted into Pane is tried there, so a separate Coding
+  Plan subscription keeps its quota card. Otherwise the card shows "Token Plan",
+  request counts for today and the month from the local ledger, and a
+  Dashboard link to QwenCloud's Token Plan Usage page. Pane makes no
+  network call for it: the Token Plan key only serves inference and
+  `/models`, and the plan's Credits quota is shown only on the
+  logged-in QwenCloud website, which Pane does not touch.
+  `qwen4-max-preview` / `qwen4.0-max-preview` (Token Plan only, no
+  published per-token price) is priced as an estimate at AIHubMix's
+  rate for the same model ($0.353 in / $1.059 out / $0.0441 cache read
+  / $0.4412 cache write per million tokens).
 
 ---
 
