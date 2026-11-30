@@ -1992,6 +1992,11 @@ let updateVersion: string | null = null;
 let checkingUpdate = false;
 let updateCheckError: string | null = null;
 let reportUpdateCheckError = false;
+// Fork (paoqiyubeipan/pane): updates are off (UPDATES_ENABLED in
+// src-tauri/src/lib.rs, which is what blocks the network). This one only
+// keeps the footer from flashing "Checking for updates…" for a check that
+// never runs.
+const FORK_UPDATES_ENABLED = false;
 
 function clearUpdateCheckError(): void {
   if (!updateCheckError) return;
@@ -2034,6 +2039,7 @@ function renderBuildInfo(): void {
 }
 
 async function checkForUpdate(showError = false): Promise<void> {
+  if (!FORK_UPDATES_ENABLED) return;
   if (updateVersion) return;
   if (showError) reportUpdateCheckError = true;
   if (checkingUpdate) return;

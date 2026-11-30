@@ -26,6 +26,13 @@
   API prices, Vibe at Mistral's prices (or your `config.toml` rates).
   OpenCode requests made through the Command Code and Muse plugins move
   from the OpenCode card to these cards.
+- **No auto-update.** The fork never asks upstream's update feed (not at
+  launch, not when the popover opens, not every 4 h), so Pane itself never
+  replaces it with upstream's build and drops the cards above. The footer
+  shows the version only; update by rebuilding the fork. Outside the app,
+  `winget upgrade` (package `Pane.Pane`) or upstream's `install.ps1` would
+  still install upstream's build over it. The switch is `UPDATES_ENABLED`
+  in `src-tauri/src/lib.rs`.
 
 ## 0.5.6 — 2026-11-23
 

@@ -3354,6 +3354,15 @@ async fn claude_redeem_credit(
     providers::claude::redeem_credit(&pid, &credit_id, redeem_request_id.as_deref()).await
 }
 
+/// Fork (paoqiyubeipan/pane): the updater is off. Its feed is upstream's,
+/// so upstream's next release would replace this build and drop the fork's
+/// providers. With this false, no update check runs (launch, popover, the
+/// 4 h loop), install_update refuses, and build_updater_with refuses any
+/// caller upstream may add; update by rebuilding the fork. The frontend's
+/// FORK_UPDATES_ENABLED (src/main.ts) only hides the footer's check text.
+/// Keep this switch and its guards when merging upstream.
+const UPDATES_ENABLED: bool = false;
+
 /// Updater with the app version stamped into the endpoint by us. Tauri's
 /// `{{current_version}}` template arrives percent-encoded and never gets
 /// substituted in query strings, so 0.4.17 installs literally reported
@@ -3383,6 +3392,9 @@ fn build_updater_with(
     app: &tauri::AppHandle,
     timeout: Option<std::time::Duration>,
 ) -> Result<tauri_plugin_updater::Updater, String> {
+    if !UPDATES_ENABLED {
+        return Err("updates are off in this fork build".into());
+    }
     use tauri_plugin_updater::UpdaterExt;
     let version = app.package_info().version.to_string();
     let endpoints = updater_endpoint_strings(&version)
@@ -3413,6 +3425,9 @@ fn build_updater_with(
 /// called from the frontend banner after check_for_update announced one.
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    if !UPDATES_ENABLED {
+        return Err("updates are off in this fork build".into());
+    }
     let updater = build_updater_for_install(&app)?;
     match updater.check().await.map_err(|e| e.to_string())? {
         Some(update) => {
@@ -3430,6 +3445,9 @@ async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 async fn live_update_check(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    if !UPDATES_ENABLED {
+        return Ok(None);
+    }
     Ok(build_updater(app)?
         .check()
         .await
@@ -3449,6 +3467,9 @@ async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
 /// 4 h. A hit emits "update-available" so the footer can show the button.
 /// 404 (no releases yet) and offline are non-events.
 fn spawn_update_checker(app: &tauri::AppHandle) {
+    if !UPDATES_ENABLED {
+        return;
+    }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -3903,6 +3924,13 @@ mod tests {
             bench_for_error("usage endpoint: HTTP 403 Forbidden"),
             (60_000, None)
         );
+    }
+
+    #[test]
+    fn fork_build_keeps_the_updater_off() {
+        // Upstream's feed would replace the fork with upstream's build.
+        let enabled = super::UPDATES_ENABLED;
+        assert!(!enabled, "the fork must not check upstream's update feed");
     }
 
     #[test]
