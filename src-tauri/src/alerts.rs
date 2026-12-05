@@ -220,7 +220,7 @@ pub(crate) fn evaluate_with_season(
             entry.seen = true;
 
             if want_reset && rolled_over {
-                let shown = crate::i18n::metric_label(cfg, &metric.label);
+                let shown = crate::i18n::provider_metric_label(cfg, &snapshot.id, &metric.label);
                 let name = format!("{} {}", snapshot.name, shown);
                 let loc = crate::i18n::resolved_locale(cfg);
                 let next = metric.resets_at.map(|resets| {
@@ -267,7 +267,7 @@ pub(crate) fn evaluate_with_season(
             }
 
             if !baseline {
-                let shown = crate::i18n::metric_label(cfg, &metric.label);
+                let shown = crate::i18n::provider_metric_label(cfg, &snapshot.id, &metric.label);
                 let name = format!("{} {}", snapshot.name, shown);
                 let loc = crate::i18n::resolved_locale(cfg);
                 if want_runout && run_out_now && !entry.run_out {

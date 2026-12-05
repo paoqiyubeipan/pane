@@ -1344,7 +1344,7 @@ function renderMetric(m: Metric, providerId: string): string {
     return `
       <div class="metric" data-mkey="${escapeHtml(`${providerId}:${m.label}`)}">
         <div class="metric-head">
-          <span class="metric-label">${escapeHtml(displayMetricLabel(m.label))}</span>
+          <span class="metric-label">${escapeHtml(displayMetricLabel(m.label, providerId))}</span>
           ${note}
         </div>
         <div class="bar" title="${escapeHtml(pace.title)}">
@@ -1373,7 +1373,7 @@ function renderMetric(m: Metric, providerId: string): string {
         : "";
     return `
       <div class="metric-text resets-row">
-        <span>${escapeHtml(displayMetricLabel(m.label))}</span>
+        <span>${escapeHtml(displayMetricLabel(m.label, providerId))}</span>
         <span class="detail resets-value clickable" data-resets="${escapeHtml(providerId)}|${escapeHtml(m.label)}">${dot}${escapeHtml(t("card.nAvailable", { n: count }))}</span>
       </div>`;
   }
@@ -1391,7 +1391,7 @@ function renderMetric(m: Metric, providerId: string): string {
         : "";
     return `
       <div class="metric-text action-row">
-        <span>${soon}${escapeHtml(displayMetricLabel(m.label))}</span>
+        <span>${soon}${escapeHtml(displayMetricLabel(m.label, providerId))}</span>
         <span class="action-right">
           <span class="detail">${escapeHtml(expiry)}</span>
         </span>
@@ -1406,13 +1406,13 @@ function renderMetric(m: Metric, providerId: string): string {
     const text = detail ? capacityRowText(detail) : displayMetricDetail(m.value ?? "");
     return `
       <div class="metric-text">
-        <span>${escapeHtml(displayMetricLabel(m.label))}</span>
+        <span>${escapeHtml(displayMetricLabel(m.label, providerId))}</span>
         <span class="detail clickable" data-cap="${escapeHtml(providerId)}|${escapeHtml(m.label)}">${escapeHtml(text)}</span>
       </div>`;
   }
   return `
     <div class="metric-text">
-      <span>${escapeHtml(displayMetricLabel(m.label))}</span>
+      <span>${escapeHtml(displayMetricLabel(m.label, providerId))}</span>
       <span class="detail">${escapeHtml(displayMetricDetail(m.value ?? ""))}</span>
     </div>`;
 }
@@ -3132,7 +3132,7 @@ function renderCustomize(): string {
           <div class="cust-row" draggable="true" data-cust-row="${escapeHtml(id)}|${escapeHtml(key)}">
             <span class="grip" title="${escapeHtml(t("customize.dragRows"))}">⠿</span>
             <label class="toggle mini"><input type="checkbox" data-visible="${escapeHtml(id)}|${escapeHtml(key)}"${visible ? " checked" : ""} /></label>
-            <span class="cust-label">${escapeHtml(displayMetricLabel(key))}</span>
+            <span class="cust-label">${escapeHtml(displayMetricLabel(key, id))}</span>
             ${starrable ? `<button class="star${starred ? " on" : ""}" data-star="${escapeHtml(id)}|${escapeHtml(key)}" title="${escapeHtml(t("customize.star"))}">★</button>` : ""}
           </div>`;
       };
@@ -4542,7 +4542,7 @@ async function buildTrayStripEntries(state: TraySyncState): Promise<TrayStripEnt
     let tooltip = `${name}\n${starredMetrics
       .map((metric) =>
         t("tray.left", {
-          label: displayMetricLabel(metric.label),
+          label: displayMetricLabel(metric.label, id),
           n: remainingPercent(metric),
         }),
       )
@@ -5697,7 +5697,7 @@ function populatePinnedOptions(): void {
       const value = `${s.id}::${m.label}`;
       select.add(
         new Option(
-          t("settings.pinOption", { name: s.name, label: displayMetricLabel(m.label) }),
+          t("settings.pinOption", { name: s.name, label: displayMetricLabel(m.label, s.id) }),
           value,
           false,
           value === current,

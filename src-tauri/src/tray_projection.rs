@@ -267,16 +267,17 @@ fn format_provider_line(
         };
     };
     if first.kind != "progress" {
-        let line = format!("{name} {}: {}", crate::i18n::metric_label(locale, &first.label),
+        let line = format!("{name} {}: {}", crate::i18n::provider_metric_label(locale, &snapshot.id, &first.label),
             crate::i18n::metric_label(locale, first.value.as_deref().unwrap_or("Unknown")));
         return append_sub2api_status(line, snapshot, &first.label, locale);
     }
-    let mut line = crate::i18n::pct_left(locale, &name, &first.label, percent_left(first));
+    let mut line =
+        crate::i18n::pct_left(locale, &snapshot.id, &name, &first.label, percent_left(first));
     let resolved = crate::i18n::resolved_locale(locale);
     let separator = if resolved == "zh" { "，" } else { ", " };
     for metric in metrics {
         let fragment = {
-            let label = crate::i18n::metric_label(locale, &metric.label);
+            let label = crate::i18n::provider_metric_label(locale, &snapshot.id, &metric.label);
             match resolved {
                 "zh" => format!("{label}: 剩余 {:.0}%", percent_left(metric)),
                 "ru" => format!("{label}: осталось {:.0}%", percent_left(metric)),

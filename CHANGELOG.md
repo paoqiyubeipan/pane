@@ -26,6 +26,14 @@
   API prices, Vibe at Mistral's prices (or your `config.toml` rates).
   OpenCode requests made through the Command Code and Muse plugins move
   from the OpenCode card to these cards.
+- **Antigravity rows named like Antigravity's own Usage panel.** The
+  card's four windows now read Gemini 5h, Gemini weekly, Claude & GPT 5h
+  and Claude & GPT weekly (Gemini 5 小时 / Gemini 每周 / Claude/GPT 5 小时 /
+  Claude/GPT 每周), in the popover, Customize, the pin list, the tray
+  tooltip and toasts, so they are no longer mistaken for the Claude
+  card's Session and Weekly. Display only: the numbers, the saved row
+  order and the local HTTP API labels (`Session`, `Weekly`, `Claude`,
+  `Claude Weekly`) are unchanged.
 - **No auto-update.** The fork never asks upstream's update feed (not at
   launch, not when the popover opens, not every 4 h), so Pane itself never
   replaces it with upstream's build and drops the cards above. The footer

@@ -366,6 +366,10 @@ const en: Dict = {
   "metric.freeRequests": "Free requests",
   "metric.expiry": "Expiry",
   "metric.modelWeekly": "{model} weekly",
+  "metric.agyGemini5h": "Gemini 5h",
+  "metric.agyGeminiWeekly": "Gemini weekly",
+  "metric.agyOther5h": "Claude & GPT 5h",
+  "metric.agyOtherWeekly": "Claude & GPT weekly",
 
   "link.Status": "Status",
   "link.Dashboard": "Dashboard",
@@ -807,6 +811,10 @@ const zh: Dict = {
   "metric.freeRequests": "免费请求",
   "metric.expiry": "到期",
   "metric.modelWeekly": "{model} 每周",
+  "metric.agyGemini5h": "Gemini 5 小时",
+  "metric.agyGeminiWeekly": "Gemini 每周",
+  "metric.agyOther5h": "Claude/GPT 5 小时",
+  "metric.agyOtherWeekly": "Claude/GPT 每周",
 
   "link.Status": "状态",
   "link.Dashboard": "控制台",
@@ -1196,6 +1204,10 @@ const ru: Dict = {
   "metric.quota": "Квота",
   "metric.freeRequests": "Бесплатные запросы",
   "metric.modelWeekly": "{model} за неделю",
+  "metric.agyGemini5h": "Gemini 5 ч",
+  "metric.agyGeminiWeekly": "Gemini за неделю",
+  "metric.agyOther5h": "Claude и GPT 5 ч",
+  "metric.agyOtherWeekly": "Claude и GPT за неделю",
 
   "link.Status": "Статус",
   "link.Dashboard": "Панель",
@@ -1401,7 +1413,25 @@ export function t(key: string, vars?: Record<string, string | number>): string {
   return s;
 }
 
-export function displayMetricLabel(label: string): string {
+/// Fork: Antigravity's four quota rows, named the way Antigravity's own
+/// Usage panel groups them ("Gemini Models" / "Claude and GPT models",
+/// each with a 5h and a weekly limit). Display only — the backend labels
+/// (Session, Weekly, Claude, Claude Weekly) stay the row ids for layout,
+/// stars, pins and the local HTTP API.
+const ANTIGRAVITY_METRIC_KEYS: Record<string, string> = {
+  Session: "metric.agyGemini5h",
+  Weekly: "metric.agyGeminiWeekly",
+  Claude: "metric.agyOther5h",
+  "Claude Weekly": "metric.agyOtherWeekly",
+};
+
+/// `providerId` is the card id (`family` or `family@account`); pass it
+/// wherever the row belongs to a known card so per-provider names apply.
+export function displayMetricLabel(label: string, providerId?: string): string {
+  if (providerId !== undefined && providerId.split("@")[0] === "antigravity") {
+    const agyKey = ANTIGRAVITY_METRIC_KEYS[label];
+    if (agyKey) return t(agyKey);
+  }
   const key = METRIC_KEYS[label];
   if (key) return t(key);
   if (label.endsWith(" weekly")) {

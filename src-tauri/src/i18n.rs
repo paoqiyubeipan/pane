@@ -144,8 +144,38 @@ fn ru_metric(label: &str) -> String {
     }
 }
 
-pub fn pct_left(cfg: &Value, name: &str, label: &str, left: f64) -> String {
-    let shown = metric_label(cfg, label);
+/// Fork: like `metric_label`, but a row of the Antigravity card is named
+/// the way Antigravity's own Usage panel groups it ("Gemini Models" /
+/// "Claude and GPT models", each with a 5h and a weekly limit). Mirrors
+/// `displayMetricLabel(label, providerId)` in src/i18n.ts. Display only —
+/// the backend labels stay the row ids.
+pub fn provider_metric_label(cfg: &Value, provider_id: &str, label: &str) -> String {
+    if provider_id.split('@').next() == Some("antigravity") {
+        let loc = resolved_locale(cfg);
+        let named = match (label, loc) {
+            ("Session", "zh") => Some("Gemini 5 小时"),
+            ("Session", "ru") => Some("Gemini 5 ч"),
+            ("Session", _) => Some("Gemini 5h"),
+            ("Weekly", "zh") => Some("Gemini 每周"),
+            ("Weekly", "ru") => Some("Gemini за неделю"),
+            ("Weekly", _) => Some("Gemini weekly"),
+            ("Claude", "zh") => Some("Claude/GPT 5 小时"),
+            ("Claude", "ru") => Some("Claude и GPT 5 ч"),
+            ("Claude", _) => Some("Claude & GPT 5h"),
+            ("Claude Weekly", "zh") => Some("Claude/GPT 每周"),
+            ("Claude Weekly", "ru") => Some("Claude и GPT за неделю"),
+            ("Claude Weekly", _) => Some("Claude & GPT weekly"),
+            _ => None,
+        };
+        if let Some(named) = named {
+            return named.to_string();
+        }
+    }
+    metric_label(cfg, label)
+}
+
+pub fn pct_left(cfg: &Value, provider_id: &str, name: &str, label: &str, left: f64) -> String {
+    let shown = provider_metric_label(cfg, provider_id, label);
     match resolved_locale(cfg) {
         "zh" => format!("{name} {shown}: 剩余 {left:.0}%"),
         "ru" => format!("{name} {shown}: осталось {left:.0}%"),
@@ -210,6 +240,34 @@ mod tests {
         assert_eq!(metric_label(&ru, "Cloud credits"), "Облачные кредиты");
         assert_eq!(metric_label(&ru, "Recent models"), "Недавние модели");
         assert_eq!(quit_label(&ru), "Выйти из Pane");
+    }
+
+    #[test]
+    fn antigravity_rows_are_named_like_its_usage_panel() {
+        let zh = json!({"locale": "zh"});
+        let en = json!({"locale": "en"});
+        let ru = json!({"locale": "ru"});
+        let agy = "antigravity";
+        assert_eq!(provider_metric_label(&zh, agy, "Session"), "Gemini 5 小时");
+        assert_eq!(provider_metric_label(&zh, agy, "Weekly"), "Gemini 每周");
+        assert_eq!(provider_metric_label(&zh, agy, "Claude"), "Claude/GPT 5 小时");
+        assert_eq!(provider_metric_label(&zh, agy, "Claude Weekly"), "Claude/GPT 每周");
+        assert_eq!(provider_metric_label(&en, agy, "Session"), "Gemini 5h");
+        assert_eq!(provider_metric_label(&en, agy, "Claude Weekly"), "Claude & GPT weekly");
+        assert_eq!(provider_metric_label(&ru, agy, "Weekly"), "Gemini за неделю");
+        assert_eq!(provider_metric_label(&ru, agy, "Claude"), "Claude и GPT 5 ч");
+        // An account-suffixed card id is still the Antigravity family.
+        assert_eq!(provider_metric_label(&zh, "antigravity@acct", "Weekly"), "Gemini 每周");
+        // Rows it does not rename, and every other card, fall through.
+        assert_eq!(provider_metric_label(&zh, agy, "Argon Weekly"), "Argon Weekly");
+        assert_eq!(provider_metric_label(&zh, "claude", "Session"), "会话");
+        assert_eq!(provider_metric_label(&zh, "claude", "Weekly"), "每周");
+        assert_eq!(provider_metric_label(&en, "codex", "Weekly"), "Weekly");
+        assert_eq!(
+            pct_left(&zh, agy, "Antigravity", "Claude Weekly", 100.0),
+            "Antigravity Claude/GPT 每周: 剩余 100%"
+        );
+        assert_eq!(pct_left(&en, "claude", "Claude", "Weekly", 45.0), "Claude Weekly: 45% left");
     }
 
     #[test]

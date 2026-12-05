@@ -351,7 +351,11 @@ guessed dollar amount.
   Answers merge per bucket, first host wins.
 - **Shows:** Gemini + Claude pool windows, plan. `Argon Weekly` also
   appears while the Antigravity IDE's language server runs — the Cloud
-  Code hosts don't serve that bucket.
+  Code hosts don't serve that bucket. In this fork the four windows are
+  displayed as Gemini 5h, Gemini weekly, Claude & GPT 5h and Claude & GPT
+  weekly, matching Antigravity's own Usage panel; the local HTTP API and
+  the saved layout still use the backend labels `Session`, `Weekly`,
+  `Claude` and `Claude Weekly`.
 - **Spend:** reads per-generation token counts from the conversation
   databases under `~/.gemini/antigravity*/conversations/*.db` — strictly
   read-only (the .pb transcripts carry no token data). Dollars are a
