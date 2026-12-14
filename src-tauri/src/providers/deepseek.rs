@@ -31,37 +31,65 @@ async fn fetch() -> Result<Snapshot, String> {
     let doc: Value = resp.json().await.map_err(|e| format!("balance parse: {e}"))?;
 
     // balance_infos rows carry stringified decimals per currency (CNY/USD).
-    let mut metrics = Vec::new();
-    for (i, row) in doc
+    let wallets: Vec<(String, f64)> = doc
         .get("balance_infos")
         .and_then(Value::as_array)
-        .unwrap_or(&vec![])
+        .map(Vec::as_slice)
+        .unwrap_or_default()
         .iter()
-        .enumerate()
-    {
-        let currency = row.get("currency").and_then(Value::as_str).unwrap_or("?");
-        let total = row
-            .get("total_balance")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let sign = if currency == "CNY" { "¥" } else { "$" };
-        // Usage line + low-credit notifications for the primary currency,
-        // metered against the highest balance seen (top-ups raise it).
-        if i == 0 {
-            if let Some(meter) = super::credit_meter(ID, sign, total) {
-                metrics.push(meter);
-            }
-        }
-        metrics.push(Metric::text(&format!("Balance ({currency})"), format!("{sign}{total:.2}")));
-    }
-    if metrics.is_empty() {
+        .map(|row| {
+            let currency = row.get("currency").and_then(Value::as_str).unwrap_or("?");
+            let total = row
+                .get("total_balance")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            (currency.to_string(), total)
+        })
+        .collect();
+    if wallets.is_empty() {
         return Err("no balance info in response".into());
+    }
+
+    let mut metrics = Vec::new();
+    if let Some(meter) = wallet_meter_in(&super::config_dir(), ID, &wallets) {
+        metrics.push(meter);
+    }
+    for (currency, total) in &wallets {
+        let sign = sign_for(currency);
+        metrics.push(Metric::text(&format!("Balance ({currency})"), format!("{sign}{total:.2}")));
     }
 
     let available = doc.get("is_available").and_then(Value::as_bool).unwrap_or(true);
     let plan = Some(if available { "Pay as you go" } else { "Out of credit" }.to_string());
     Ok(Snapshot::ok(ID, NAME, plan, metrics))
+}
+
+fn sign_for(currency: &str) -> &'static str {
+    if currency == "CNY" {
+        "¥"
+    } else {
+        "$"
+    }
+}
+
+/// One "Credits used" bar (and the low-credit alerts) for the currency
+/// that actually holds money. An account can list a drained USD row ahead
+/// of a funded CNY one; metering the first row would show a full bar while
+/// yuan are still left. The largest balance wins, ties keep the API's
+/// order. When every row is empty, the currency the bar last tracked is
+/// the one that answers (others return None without touching the
+/// baseline), so it still reads 100% used rather than vanishing.
+fn wallet_meter_in(
+    dir: &std::path::Path,
+    provider: &str,
+    wallets: &[(String, f64)],
+) -> Option<Metric> {
+    let mut ranked: Vec<&(String, f64)> = wallets.iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.into_iter().find_map(|(currency, total)| {
+        super::credit_meter_for_currency_in(dir, provider, currency, sign_for(currency), *total)
+    })
 }
 
 /// No platform key: a machine running the DeepSeek Harness desktop app
@@ -83,6 +111,68 @@ mod tests {
             std::env::temp_dir().join(format!("pane-deepseek-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    fn wallets(rows: &[(&str, f64)]) -> Vec<(String, f64)> {
+        rows.iter().map(|(c, t)| (c.to_string(), *t)).collect()
+    }
+
+    /// Own provider id per test: the baseline generation map is global
+    /// and other tests bump "deepseek" while they run.
+    fn meter(dir: &std::path::Path, id: &str, rows: &[(&str, f64)]) -> Option<Metric> {
+        wallet_meter_in(dir, id, &wallets(rows))
+    }
+
+    /// The reported bug: a drained USD row listed ahead of a funded CNY
+    /// row, plus a currency-less legacy high-water of 0.96. The bar must
+    /// follow the yuan that are left, not show $0.00 of $0.96 (100%).
+    #[test]
+    fn bar_follows_the_funded_currency_not_the_first_row() {
+        let dir = fixture("funded");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("credit_baselines.json"),
+            r#"{"deepseek-test-funded": 0.96}"#,
+        )
+        .unwrap();
+        let m = meter(&dir, "deepseek-test-funded", &[("USD", 0.0), ("CNY", 0.80)]).unwrap();
+        assert_eq!(m.used_percent, Some(0.0));
+        assert_eq!(m.detail.as_deref(), Some("¥0.80 of ¥0.80 left"));
+
+        let m = meter(&dir, "deepseek-test-funded", &[("USD", 0.0), ("CNY", 0.20)]).unwrap();
+        assert!((m.used_percent.unwrap() - 75.0).abs() < 1e-9);
+        assert_eq!(m.detail.as_deref(), Some("¥0.20 of ¥0.80 left"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Money moving from one currency to the other starts a fresh
+    /// baseline instead of measuring dollars against a yuan pot.
+    #[test]
+    fn switching_currency_resets_the_high_water_mark() {
+        let dir = fixture("switch");
+        std::fs::create_dir_all(&dir).unwrap();
+        meter(&dir, "deepseek-test-switch", &[("CNY", 10.0)]).unwrap();
+        let m = meter(&dir, "deepseek-test-switch", &[("CNY", 0.0), ("USD", 5.0)]).unwrap();
+        assert_eq!(m.used_percent, Some(0.0));
+        assert_eq!(m.detail.as_deref(), Some("$5.00 of $5.00 left"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every row empty: the currency the bar was tracking still answers
+    /// with 100% used (so "Almost Out" stays true), whatever row comes
+    /// first, and the other currency doesn't wipe its baseline.
+    #[test]
+    fn empty_wallet_keeps_the_tracked_currency_at_full() {
+        let dir = fixture("empty");
+        std::fs::create_dir_all(&dir).unwrap();
+        meter(&dir, "deepseek-test-empty", &[("USD", 0.0), ("CNY", 10.0)]).unwrap();
+        let m = meter(&dir, "deepseek-test-empty", &[("USD", 0.0), ("CNY", 0.0)]).unwrap();
+        assert_eq!(m.used_percent, Some(100.0));
+        assert_eq!(m.detail.as_deref(), Some("¥0.00 of ¥10.00 left"));
+        // A top-up afterwards still meters against the remembered pot.
+        let m = meter(&dir, "deepseek-test-empty", &[("USD", 0.0), ("CNY", 5.0)]).unwrap();
+        assert_eq!(m.detail.as_deref(), Some("¥5.00 of ¥10.00 left"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The keyless branch: Harness sessions on disk → ok "Harness" card;

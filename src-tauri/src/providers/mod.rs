@@ -426,15 +426,12 @@ pub fn credential_string(target: &str) -> Option<String> {
     Some(text)
 }
 
-/// Percent-used meter for pay-as-you-go balances. These APIs report only
-/// what's left — never "of how much" — so Pane remembers the highest
-/// balance it has ever seen per provider (a top-up raises it automatically)
-/// and meters usage against that high-water mark. Persisted so restarts
-/// keep the story. As a progress row it also feeds the notification rules
-/// ("Almost Out" fires under 10% remaining) like every other meter.
-pub fn credit_meter(provider: &str, sign: &str, balance: f64) -> Option<Metric> {
-    credit_meter_labeled(provider, sign, balance, "Credits used", "")
-}
+// Percent-used meters for pay-as-you-go balances. These APIs report only
+// what's left — never "of how much" — so Pane remembers the highest
+// balance it has ever seen per provider (a top-up raises it automatically)
+// and meters usage against that high-water mark. Persisted so restarts
+// keep the story. As a progress row it also feeds the notification rules
+// ("Almost Out" fires under 10% remaining) like every other meter.
 
 /// Shared with forget_credit_baselines_in so a key rotation cannot race
 /// a refresh that is raising the high-water mark.
@@ -495,11 +492,6 @@ fn expected_credit_meter_generation(provider: &str) -> u64 {
         .unwrap_or_else(|| credit_baseline_generation(provider))
 }
 
-/// credit_meter with a caller-chosen row label and caption suffix —
-/// purchased-credit pools (Codex Extra credits, Devin's extra balance)
-/// meter identically but shouldn't all be called "Credits used", and some
-/// carry an extra unit in the caption ("· N credits").
-
 /// First 12 hex chars of a digest of the trimmed credential — enough to
 /// tell one key from another without storing anything reversible. Never
 /// log it alongside anything that reveals the key, and never persist the
@@ -512,6 +504,10 @@ pub(crate) fn key_fingerprint(secret: &str) -> String {
         .collect()
 }
 
+/// A credit meter with a caller-chosen row label and caption suffix —
+/// purchased-credit pools (Codex Extra credits, Devin's extra balance)
+/// meter identically but shouldn't all be called "Credits used", and some
+/// carry an extra unit in the caption ("· N credits").
 pub fn credit_meter_labeled(
     provider: &str,
     sign: &str,
@@ -556,6 +552,55 @@ pub fn credit_meter_labeled_identity_in(
     caption_suffix: &str,
     identity_key: Option<&str>,
 ) -> Option<Metric> {
+    credit_meter_inner(
+        dir,
+        provider,
+        sign,
+        balance,
+        label,
+        caption_suffix,
+        identity_key,
+        true,
+    )
+}
+
+/// "Credits used" for a wallet that holds several currencies (DeepSeek
+/// reports a CNY row and a USD row). The high-water mark is bound to the
+/// metered currency, so moving from ¥ to $ starts a fresh baseline instead
+/// of measuring dollars against a yuan pot. A bare legacy number is not
+/// adopted: it never said which currency it was. Called with a currency
+/// other than the stored one and a zero balance, it returns None and
+/// writes nothing — callers may try each currency in turn.
+pub fn credit_meter_for_currency_in(
+    dir: &Path,
+    provider: &str,
+    currency: &str,
+    sign: &str,
+    balance: f64,
+) -> Option<Metric> {
+    credit_meter_inner(
+        dir,
+        provider,
+        sign,
+        balance,
+        "Credits used",
+        "",
+        Some(currency),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn credit_meter_inner(
+    dir: &Path,
+    provider: &str,
+    sign: &str,
+    balance: f64,
+    label: &str,
+    caption_suffix: &str,
+    identity_key: Option<&str>,
+    trust_legacy: bool,
+) -> Option<Metric> {
     if !balance.is_finite() || balance < 0.0 {
         return None;
     }
@@ -592,7 +637,8 @@ pub fn credit_meter_labeled_identity_in(
     // adopt it under this credential (trust on first sight) rather than
     // wiping every existing user's high-water mark on upgrade.
     let mut high = stored_high;
-    if stored_fp.is_some() && fp.as_deref() != stored_fp.as_deref() {
+    let untrusted_legacy = !trust_legacy && fp.is_some() && stored_fp.is_none();
+    if (stored_fp.is_some() && fp.as_deref() != stored_fp.as_deref()) || untrusted_legacy {
         high = 0.0;
     }
     let adopt_fp = fp.is_some() && stored_fp.is_none() && entry.is_some();
